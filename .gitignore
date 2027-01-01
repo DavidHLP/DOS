@@ -11,8 +11,10 @@ fleet.env
 *.secret
 secrets/
 
-# Editor / OS artifacts
+# Editor / OS / Python artifacts
 .DS_Store
 *.swp
 *.bak
 *.log
+__pycache__/
+*.py[cod]

@@ -65,9 +65,13 @@ if [ "$RUN_ALL" -eq 1 ]; then
   source "$FLEET_FILE"
   STATUS=0
   for entry in ${DOS_FLEET:-}; do
-    h="${entry%%:*}"
-    r="${entry#*:}"
-    [ "$r" = "$h" ] && r="$ROLE"
+    if [[ "$entry" == *:* ]]; then
+      h="${entry%%:*}"
+      r="${entry#*:}"
+    else
+      h="$entry"
+      r="$ROLE"
+    fi
     args=(--host "$h" --role "$r")
     [ "$SKIP_SYSTEM" -eq 1 ] && args+=(--skip-system)
     [ "$SKIP_USER" -eq 1 ] && args+=(--skip-user)

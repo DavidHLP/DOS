@@ -9,7 +9,7 @@ echo "=== [1/5] Shell & Python syntax checks ==="
 bash -n bin/agent-display bin/dos-doctor bin/dos-apply \
   profiles/role-dev/nvidia-d3cold/zz-disable-nvidia.conf \
   tests/check-no-secrets.sh tests/run-tests.sh
-python3 -m py_compile profiles/net-cn/ssh-route
+python3 -B -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' profiles/net-cn/ssh-route
 echo "OK: syntax checks passed."
 
 echo "=== [2/5] Secret & PII leak guard ==="

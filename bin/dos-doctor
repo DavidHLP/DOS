@@ -277,9 +277,13 @@ if [ "$RUN_ALL" -eq 1 ]; then
   # shellcheck disable=SC1090
   source "$FLEET_FILE"
   for entry in ${DOS_FLEET:-}; do
-    h="${entry%%:*}"
-    r="${entry#*:}"
-    [ "$r" = "$h" ] && r="auto"
+    if [[ "$entry" == *:* ]]; then
+      h="${entry%%:*}"
+      r="${entry#*:}"
+    else
+      h="$entry"
+      r="auto"
+    fi
     run_probe "$h" "$r" "$SHARE" "$SMOKE" || STATUS=1
   done
 else
