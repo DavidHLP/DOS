@@ -1,5 +1,7 @@
 # DOS (David's Agent OS)
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 > 面向 AI 编码智能体（Claude Code / Codex / T3 Code）的个人 Linux 节点配置层、体检工具与运维手册。
 
 DOS 不是从零造轮子的 Linux 发行版，而是参考 [pingdotgg/t3os](https://github.com/pingdotgg/t3os) 的思路，针对**多台真实笔记本 / 迷你主机 / VPS 混合机群**沉淀出的一套可复现配置层：
@@ -116,4 +118,4 @@ agent-display stop task1                    # 用完即关（或 stop all）
 
 ## License
 
-[MIT](LICENSE)
+[MITNC-1.1](LICENSE)（MIT + No Capture License，源码可用协议）。
