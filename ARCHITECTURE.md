@@ -4,7 +4,7 @@ DOS 是一套**以 Omarchy（Arch + Linux 7.3 + Btrfs + Limine + Snapper）为�
 
 ## 设计信条
 
-1. **Omarchy 底座，零妥协专用化**：保留 Omarchy 领先的 7.3 内核、无 Snap、无 AppArmor 沙箱拦截、Btrfs 透明压缩/CoW 与 Limine + Snapper 回滚能力，在此之上完整构建对标 `t3os` 的专用 Agent OS 运行时与裸机 U 盘构建器。
+1. **Omarchy 底座，零妥协专用化**：保留 Omarchy 领先的 7.3 内核、无 Snap、无 AppArmor 沙箱拦截、Btrfs 透明压缩/CoW 与 Limine + Snapper 回滚能力，在此之上借鉴 [pingdotgg/t3os](https://github.com/pingdotgg/t3os) 的 Agent-first 架构理念，构建完整的专用 Agent OS 运行时与裸机 U 盘构建器。
 2. **专用机零阻断（Dedicated-Only）**：
    - 裸机装机采用**无加密 Btrfs 分区布局**（`@`、`@home`、`@tmp`、`@log`、`@pkg`、`@t3`），消除重启卡死在 LUKS 密码界面的单点故障。
    - **全免密 `sudo`**（`/etc/sudoers.d/90-dos`），Agent 可自主安装依赖并立即惠及同机所有线程。
@@ -13,7 +13,7 @@ DOS 是一套**以 Omarchy（Arch + Linux 7.3 + Btrfs + Limine + Snapper）为�
    - `dos-spaced` 管理最多 40 个独立 `Xvnc + OpenBox` 空间（`:100..:139`），每个空间运行在独立的 `dos-space-N.slice`（默认 `MemoryMax=6G`、`MemorySwapMax=1G`），单个失控浏览器只会在自己的空间内被回收，绝不拖垮整机。
    - 空间按会话 Key（`CLAUDE_CODE_SESSION_ID` / `CODEX_THREAD_ID`）自动绑定，`agent-shell.sh` 通过 Claude Code `managed-settings.json` 与 Codex `BASH_ENV` 将 `DISPLAY` 透明注入对应会话的 Shell 命令；断开连接后保活 30 分钟支持恢复。
    - 内置纯 Python 标准库实现的 **`desktop_mcp.py`** MCP Server，零额外依赖提供截图、键鼠、窗口管理与隔离 Chrome/Chromium 启动能力。
-4. **笔记本散热与国内多路网络原生增强（超越 `t3os` 的自研部分）**：
+4. **笔记本散热与国内多路网络原生增强**：
    - **散热与电池保护**：默认不盲目锁死 `performance` 导致旧笔记本过热降频；自动配置 80% 充电上限（`90-dos-battery.conf`）防鼓包；支持 NVIDIA 闲置/异常独显全链路 `D3cold` 硬件断电。
    - **三层冗余远程通道**：原生整合 Tailscale + 双 FRP（主隧道 + STCP）+ 无头 VPN + `ssh-route` 自动择路；`net-watchdog` 每 2 分钟自愈网络、Tailscale、FRP 与无头 VPN（断网绝不重启机器）。
 

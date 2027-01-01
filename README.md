@@ -3,7 +3,7 @@
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
 > **DOS 不是给人用的，是给 AI 智能体用的。**
-> 以 Omarchy（Arch + Linux 7.3 + Btrfs + Limine + Snapper）为底座，彻底对标并超越 `t3os` 的无妥协 Agent 专用操作系统与无人值守裸机装机体系。
+> 以 Omarchy（Arch + Linux 7.3 + Btrfs + Limine + Snapper）为底座的专用 Agent 操作系统与无人值守裸机装机体系。
 
 完整技术架构请见 [ARCHITECTURE.md](ARCHITECTURE.md)，Agent 装机与排障规程见 [PLAYBOOK.md](PLAYBOOK.md)。
 
@@ -18,7 +18,7 @@
 
 ## 两种落地方式
 
-### 方式 1：裸机插 U 盘全自动装机（对标 `t3os`）
+### 方式 1：裸机插 U 盘全自动装机
 
 ```bash
 # 1. 保存可选凭据到 ~/.config/dos/secrets/（永不入库）
@@ -71,6 +71,10 @@ dos doctor                    # 运行本机全项健康体检
 ./tests/run-tests.sh          # 语法、密钥防泄漏、dos-space/desktop_mcp/agent-shell 单元测试与 dry-run 矩阵
 ./tests/vm-install.sh         # 可选：在本地 KVM/QEMU 虚拟机中端到端验证裸机 ISO 全自动安装
 ```
+
+## 致谢
+
+DOS 的许多核心思路——包括“为智能体而不是人类设计系统”、按会话隔离的虚拟屏幕与 cgroup 内存围栏、无阻塞 `desktop` MCP、`agent-shell` 自动注入 `DISPLAY`、带防循环熔断的硬件看门狗、网络自愈与 `doctor` 体检工作流——均深受 Theo 与社区项目 **[pingdotgg/t3os](https://github.com/pingdotgg/t3os)** 启发并借鉴了其设计理念。同时感谢 **[Omarchy](https://omarchy.org/)** 提供出色的 Arch Linux 底座，以及 **[the-shop/mitnc](https://github.com/the-shop/mitnc)** 提供 `MITNC-1.1` 协议文本。
 
 ## License
 
