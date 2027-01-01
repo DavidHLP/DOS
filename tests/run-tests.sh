@@ -42,14 +42,14 @@ if command -v visudo >/dev/null 2>&1; then
   visudo -cf stick/root/etc/sudoers.d/90-dos
 fi
 if command -v nft >/dev/null 2>&1; then
-  if unshare -Urn true 2>/dev/null; then
+  if unshare -Urn nft list tables >/dev/null 2>&1; then
     unshare -Urn nft -c -f stick/root/etc/dos/firewall.nft
     echo "OK: firewall.nft validated via unshare nft -c -f."
-  elif [ "$(id -u)" -eq 0 ]; then
+  elif nft list tables >/dev/null 2>&1; then
     nft -c -f stick/root/etc/dos/firewall.nft
     echo "OK: firewall.nft validated via nft -c -f."
   else
-    echo "SKIP: nft -c -f requires userns or root."
+    echo "SKIP: nft -c -f requires CAP_NET_ADMIN or userns."
   fi
 fi
 

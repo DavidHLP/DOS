@@ -10,6 +10,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install nftables for real firewall validation
+        run: sudo apt-get update && sudo apt-get install -y nftables
+      - name: Validate firewall.nft with CAP_NET_ADMIN
+        run: sudo nft -c -f stick/root/etc/dos/firewall.nft
       - name: Run DOS test suite
         run: ./tests/run-tests.sh
 
