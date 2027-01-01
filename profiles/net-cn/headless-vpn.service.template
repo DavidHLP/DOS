@@ -1,0 +1,19 @@
+# User unit template: ~/.config/systemd/user/headless-vpn.service
+# Launches a desktop-free VPN client backed by Xvfb
+[Unit]
+Description=Headless VPN client without a visible desktop
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/myworkflow-vpn-client
+RuntimeDirectory=myworkflow-vpn-client
+RuntimeDirectoryMode=0700
+KillMode=mixed
+TimeoutStopSec=30s
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

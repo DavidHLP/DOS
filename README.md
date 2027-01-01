@@ -18,39 +18,60 @@ DOS/
 ├── PLAYBOOK.md                              # 给 Agent 读的装机、对齐与排障流程
 ├── fleet.example.env                        # 节点清单示例（本地使用 fleet.env，已 gitignore）
 ├── bin/
-│   ├── dos-doctor                           # 单机/多机一键体检（支持 --share 脱敏输出）
-│   ├── dos-apply                            # 幂等配置落地脚本（支持 --dry-run / --role）
+│   ├── dos-doctor                           # 单机/多机一键体检（支持 --all / --smoke / --share）
+│   ├── dos-apply                            # 幂等配置落地脚本（支持 --all / --role / --dry-run）
 │   └── agent-display                        # 独立虚拟显示管理器（Xvnc + OpenBox）
 ├── profiles/
 │   ├── base/
 │   │   ├── logind-no-sleep.conf             # 禁止合盖与空闲休眠
-│   │   └── tmpfiles-tmp-clean.conf          # /tmp 开机清空 + 7 天自动清理
+│   │   ├── tmpfiles-tmp-clean.conf          # /tmp 开机清空 + 7 天自动清理
+│   │   └── mise.toml                        # 基础用户工具链基线（node/pnpm/uv/gh）
+│   ├── net-cn/
+│   │   ├── README.md                        # Tailscale + 双 FRP + 无头代理三层冗余方案
+│   │   ├── ssh-route                        # 自动择路 SSH ProxyUseFdpass 脚本
+│   │   ├── ssh-config.example               # 控制端 ~/.ssh/config 多路模板
+│   │   ├── frpc-primary.service.template    # 主 FRP 隧道 user unit 模板
+│   │   ├── frpc-stcp.service.template       # 备 STCP 隧道 user unit 模板
+│   │   ├── frpc-stcp.toml.example           # STCP 占位配置模板
+│   │   └── headless-vpn.service.template    # 无头 VPN 客户端 user unit 模板
 │   ├── role-service/
-│   │   └── t3code-limits.conf               # 服务机 cgroup 内存限额（保护常驻服务）
-│   └── role-dev/
-│       ├── t3code-limits.conf               # 开发机 cgroup 内存限额
-│       └── nvidia-d3cold/                   # NVIDIA 独显持久化禁用 + D3cold 断电
-└── docs/
-    └── known-catches.md                     # 机群真实踩坑与 Check/Do 排障手册
+│   │   ├── README.md                        # 常驻服务节点架构说明
+│   │   ├── t3code-limits.conf               # 服务机 cgroup 内存限额（保护常驻服务）
+│   │   └── docker-compose.example.yml       # Hindsight + Meilisearch 脱敏编排模板
+│   ├── role-dev/
+│   │   ├── t3code-limits.conf               # 开发机 cgroup 内存限额
+│   │   └── nvidia-d3cold/                   # NVIDIA 独显持久化禁用 + D3cold 断电
+│   └── role-vps/
+│       ├── README.md                        # 云端 VPS 节点基线说明
+│       └── t3code-limits.conf               # 8 GiB 云主机 cgroup 内存限额
+├── docs/
+│   └── known-catches.md                     # 机群真实踩坑与 Check/Do 排障手册
+└── tests/
+    ├── run-tests.sh                         # 语法、dry-run、脱敏与 CLI 自动化测试
+    └── check-no-secrets.sh                  # 密钥与私网地址防泄漏守卫
 ```
 
 ## 快速开始
 
-### 1. 体检本机或远程 SSH 节点
+### 1. 体检本机或整个机群
 
 ```bash
 # 体检本机
 ./bin/dos-doctor
 
-# 体检单台 SSH 节点
+# 体检单台 SSH 节点（可附加 --smoke 做虚拟屏幕冒烟测试）
 ./bin/dos-doctor --host service --role service
-./bin/dos-doctor --host remote-dev --role dev
+./bin/dos-doctor --host remote-dev --role dev --smoke
+
+# 体检 fleet.env 中登记的全部节点
+cp fleet.example.env fleet.env
+./bin/dos-doctor --all
 
 # 脱敏输出（用于分享或附在 Issue 中）
 ./bin/dos-doctor --host remote-dev --share
 ```
 
-### 2. 应用配置到目标节点
+### 2. 应用配置到单台节点或全机群
 
 ```bash
 # 演练（不修改系统）
@@ -59,14 +80,23 @@ DOS/
 # 仅应用用户级配置（无需 sudo：t3code 限额、agent-display、pnpm）
 ./bin/dos-apply --role service --skip-system
 
+# 批量向全机群同步用户级配置（如更新 agent-display 与限额）
+./bin/dos-apply --all --skip-system
+
+# 控制端安装多路 SSH 择路脚本到 ~/.ssh/ssh-route
+./bin/dos-apply --install-ssh-route --skip-system
+
 # 完整应用（用户级 + 系统级：Btrfs @tmp、禁休眠、Xvnc/OpenBox/xdotool、Snapper 限额）
 ./bin/dos-apply --role dev
 
-# 远程通过 SSH 执行（仅用户级）
-./bin/dos-apply --host remote-dev --role dev --skip-system
-
 # 可选：在需要降温且不用独显的笔记本上持久化禁用 NVIDIA 独显
 ./bin/dos-apply --role dev --disable-nvidia
+```
+
+### 3. 运行仓库自检测试
+
+```bash
+./tests/run-tests.sh
 ```
 
 ### 3. 按需开启隔离虚拟屏幕

@@ -1,0 +1,26 @@
+# Sanitized reference stack for a DOS service node (Hindsight + Meilisearch)
+# Set secrets via a local gitignored .env file before running `docker compose up -d`.
+
+services:
+  hindsight:
+    image: ghcr.io/vectorize-io/hindsight:1.4.1
+    container_name: hindsight
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8888:8888"
+    volumes:
+      - ${HOME}/.hindsight/data:/home/hindsight/.pg0
+    mem_limit: 6g
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.8
+    container_name: meilisearch
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7700:7700"
+    environment:
+      - MEILI_ENV=production
+      - MEILI_MASTER_KEY=${MEILI_MASTER_KEY:?set MEILI_MASTER_KEY in local .env}
+    volumes:
+      - ${HOME}/.local/share/meilisearch:/meili_data
+    mem_limit: 2g

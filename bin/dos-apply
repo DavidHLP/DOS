@@ -6,10 +6,12 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 ROLE="base"
 HOST=""
+RUN_ALL=0
 SKIP_SYSTEM=0
 SKIP_USER=0
 DISABLE_NVIDIA=0
 CLEAR_MISE_CACHE=0
+INSTALL_SSH_ROUTE=0
 DRY_RUN=0
 
 usage() {
@@ -20,9 +22,11 @@ Usage:
 Options:
   --role <role>        base | service | dev | vps (default: base)
   --host <ssh-alias>   Run on a remote SSH host (copies repo to temp dir and runs there)
+  --all                Run across every host:role entry in fleet.env (DOS_FLEET)
   --skip-system        Skip sudo system-level changes (only apply user-level configs)
   --skip-user          Skip user-level changes
   --disable-nvidia     Persistently blacklist NVIDIA & enable PCIe D3cold power-down (Omarchy/Arch)
+  --install-ssh-route  Install profiles/net-cn/ssh-route to ~/.ssh/ssh-route (control workstation)
   --clear-mise-cache   Run `mise cache clear`
   --dry-run            Show actions without making changes
   -h, --help           Show this help
@@ -33,9 +37,11 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --role) ROLE="${2:-base}"; shift 2 ;;
     --host) HOST="${2:-}"; shift 2 ;;
+    --all) RUN_ALL=1; shift ;;
     --skip-system) SKIP_SYSTEM=1; shift ;;
     --skip-user) SKIP_USER=1; shift ;;
     --disable-nvidia) DISABLE_NVIDIA=1; shift ;;
+    --install-ssh-route) INSTALL_SSH_ROUTE=1; shift ;;
     --clear-mise-cache) CLEAR_MISE_CACHE=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -47,6 +53,32 @@ case "$ROLE" in
   base|service|dev|vps) ;;
   *) echo "Invalid --role: $ROLE" >&2; exit 2 ;;
 esac
+
+# Fleet fan-out wrapper
+if [ "$RUN_ALL" -eq 1 ]; then
+  FLEET_FILE="$REPO_ROOT/fleet.env"
+  if [ ! -f "$FLEET_FILE" ]; then
+    echo "Missing $FLEET_FILE (copy fleet.example.env to fleet.env first)." >&2
+    exit 1
+  fi
+  # shellcheck disable=SC1090
+  source "$FLEET_FILE"
+  STATUS=0
+  for entry in ${DOS_FLEET:-}; do
+    h="${entry%%:*}"
+    r="${entry#*:}"
+    [ "$r" = "$h" ] && r="$ROLE"
+    args=(--host "$h" --role "$r")
+    [ "$SKIP_SYSTEM" -eq 1 ] && args+=(--skip-system)
+    [ "$SKIP_USER" -eq 1 ] && args+=(--skip-user)
+    [ "$DISABLE_NVIDIA" -eq 1 ] && args+=(--disable-nvidia)
+    [ "$CLEAR_MISE_CACHE" -eq 1 ] && args+=(--clear-mise-cache)
+    [ "$DRY_RUN" -eq 1 ] && args+=(--dry-run)
+    printf "=== dos-apply: %s (role=%s) ===\n" "$h" "$r"
+    "$0" "${args[@]}" || STATUS=1
+  done
+  exit "$STATUS"
+fi
 
 # Remote execution wrapper
 if [ -n "$HOST" ]; then
@@ -80,13 +112,20 @@ apply_user() {
   run mkdir -p "$HOME/.local/bin"
   run install -m 0755 "$REPO_ROOT/bin/agent-display" "$HOME/.local/bin/agent-display"
 
-  # 2. Apply t3code.service cgroup memory limits (hot-applied without restarting t3code)
-  local limits_src=""
-  if [ "$ROLE" = "service" ]; then
-    limits_src="$REPO_ROOT/profiles/role-service/t3code-limits.conf"
-  elif [ "$ROLE" = "dev" ]; then
-    limits_src="$REPO_ROOT/profiles/role-dev/t3code-limits.conf"
+  # 2. Optional: install multi-route ssh-route helper on control workstation
+  if [ "$INSTALL_SSH_ROUTE" -eq 1 ]; then
+    run mkdir -p "$HOME/.ssh"
+    run chmod 0700 "$HOME/.ssh"
+    run install -m 0755 "$REPO_ROOT/profiles/net-cn/ssh-route" "$HOME/.ssh/ssh-route"
   fi
+
+  # 3. Apply t3code.service cgroup memory limits (hot-applied without restarting t3code)
+  local limits_src=""
+  case "$ROLE" in
+    service) limits_src="$REPO_ROOT/profiles/role-service/t3code-limits.conf" ;;
+    dev)     limits_src="$REPO_ROOT/profiles/role-dev/t3code-limits.conf" ;;
+    vps)     limits_src="$REPO_ROOT/profiles/role-vps/t3code-limits.conf" ;;
+  esac
 
   if [ -n "$limits_src" ] && systemctl --user list-unit-files t3code.service >/dev/null 2>&1; then
     run mkdir -p "$HOME/.config/systemd/user/t3code.service.d"
@@ -102,12 +141,12 @@ apply_user() {
     fi
   fi
 
-  # 3. Ensure pnpm is available via mise when mise is installed
+  # 4. Ensure pnpm is available via mise when mise is installed
   if command -v mise >/dev/null 2>&1 && ! command -v pnpm >/dev/null 2>&1; then
     run mise use -g pnpm@latest
   fi
 
-  # 4. Optional mise cache cleanup
+  # 5. Optional mise cache cleanup
   if [ "$CLEAR_MISE_CACHE" -eq 1 ] && command -v mise >/dev/null 2>&1; then
     run mise cache clear
   fi
@@ -157,16 +196,17 @@ apply_system() {
     run $SUDO install -m 0644 "$REPO_ROOT/profiles/base/logind-no-sleep.conf" /etc/systemd/logind.conf.d/40-no-sleep.conf
   fi
 
-  # 3. Install isolated virtual display stack (Xvnc + OpenBox + xdotool)
+  # 3. Install isolated virtual display stack & core CLI packages
   if command -v pacman >/dev/null 2>&1; then
     run $SUDO pacman -S --needed --noconfirm tigervnc openbox xdotool
   elif command -v apt-get >/dev/null 2>&1; then
     run $SUDO apt-get update
-    run $SUDO apt-get install -y tigervnc-standalone-server openbox xdotool
+    run $SUDO apt-get install -y tigervnc-standalone-server openbox xdotool \
+      ripgrep fd-find jq sqlite3 ffmpeg imagemagick
   fi
 
   # 4. Tighten Snapper retention to keep /boot healthy
-  if [ -f /etc/snapper/configs/root ]; then
+  if [ -f /etc/snapper/configs/root ] && [ "$ROLE" != "vps" ]; then
     run $SUDO sed -i -E 's/^NUMBER_LIMIT=.*/NUMBER_LIMIT="3"/; s/^NUMBER_LIMIT_IMPORTANT=.*/NUMBER_LIMIT_IMPORTANT="3"/' /etc/snapper/configs/root
   fi
 

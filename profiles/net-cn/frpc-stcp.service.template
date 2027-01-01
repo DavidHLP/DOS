@@ -1,0 +1,14 @@
+# User unit template: ~/.config/systemd/user/frpc-stcp.service
+[Unit]
+Description=Secondary FRP client (STCP SSH)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/frpc-stcp -c %h/.config/frp/frpc-stcp.toml
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

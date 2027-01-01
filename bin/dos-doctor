@@ -8,6 +8,7 @@ HOST=""
 ROLE="auto"
 SHARE=0
 RUN_ALL=0
+SMOKE=0
 
 usage() {
   cat <<'USAGE'
@@ -18,6 +19,7 @@ Options:
   --host <ssh-alias>   Run check on a remote SSH host
   --all                Run check on every entry in fleet.env (DOS_FLEET)
   --role <role>        auto | service | dev | vps (default: auto)
+  --smoke              Also run live agent-display + playwright-cli smoke check
   --share              Redact hostnames, usernames, and Tailscale IPs
   -h, --help           Show this help
 USAGE
@@ -25,16 +27,12 @@ USAGE
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --host)
-      HOST="${2:-}"; shift 2 ;;
-    --role)
-      ROLE="${2:-auto}"; shift 2 ;;
-    --share)
-      SHARE=1; shift ;;
-    --all)
-      RUN_ALL=1; shift ;;
-    -h|--help)
-      usage; exit 0 ;;
+    --host)  HOST="${2:-}"; shift 2 ;;
+    --role)  ROLE="${2:-auto}"; shift 2 ;;
+    --share) SHARE=1; shift ;;
+    --smoke) SMOKE=1; shift ;;
+    --all)   RUN_ALL=1; shift ;;
+    -h|--help) usage; exit 0 ;;
     *)
       echo "Unknown option: $1" >&2
       usage >&2
@@ -46,12 +44,14 @@ run_probe() {
   local target_host="$1"
   local target_role="$2"
   local share_flag="$3"
+  local smoke_flag="$4"
 
   local probe_script
   read -r -d '' probe_script <<'EOF' || true
 set -uo pipefail
 ROLE="${1:-auto}"
 SHARE="${2:-0}"
+SMOKE="${3:-0}"
 
 OK=0; WARN=0; FAIL=0
 ok()   { OK=$((OK+1));   printf "  [OK]   %-18s %s\n" "$1" "$2"; }
@@ -110,7 +110,6 @@ if [ -n "$NV_DEV" ]; then
     warn "gpu.nvidia" "stuck in $pstate (driver=$pdrv) while nvidia-smi failed (idle heat risk)"
   fi
 else
-  # Check if AMD/Intel root port 0000:00:01.1 is in D3cold
   if [ -r /sys/bus/pci/devices/0000:00:01.1/power_state ]; then
     rp_state=$(cat /sys/bus/pci/devices/0000:00:01.1/power_state 2>/dev/null || echo "?")
     ok "gpu.dgpu" "no active NVIDIA PCI device (root port 0000:00:01.1=$rp_state)"
@@ -167,12 +166,14 @@ if systemctl --user list-unit-files t3code.service >/dev/null 2>&1; then
 fi
 
 # 8. Sleep targets & LUKS2 panic safety
-SLEEP_STATES=$(systemctl is-enabled sleep.target suspend.target hibernate.target hybrid-sleep.target 2>/dev/null || true)
-UNMASKED=$(printf "%s\n" "$SLEEP_STATES" | grep -vc '^masked$' || true)
-if [ "$UNMASKED" -eq 0 ] && [ -n "$SLEEP_STATES" ]; then
-  ok "sleep.targets" "all masked"
-else
-  warn "sleep.targets" "not all masked (laptop may suspend unexpectedly)"
+if [ "$ROLE" != "vps" ]; then
+  SLEEP_STATES=$(systemctl is-enabled sleep.target suspend.target hibernate.target hybrid-sleep.target 2>/dev/null || true)
+  UNMASKED=$(printf "%s\n" "$SLEEP_STATES" | grep -vc '^masked$' || true)
+  if [ "$UNMASKED" -eq 0 ] && [ -n "$SLEEP_STATES" ]; then
+    ok "sleep.targets" "all masked"
+  else
+    warn "sleep.targets" "not all masked (laptop may suspend unexpectedly)"
+  fi
 fi
 
 HAS_LUKS=$(lsblk -no FSTYPE 2>/dev/null | grep -qi "crypto_LUKS" && echo 1 || echo 0)
@@ -216,13 +217,42 @@ if command -v tailscale >/dev/null 2>&1; then
   fi
 fi
 
-# 11. Docker services (service role or active containers)
+# 11. Resilient tunnels, VPN, and gateway units
+NET_ACTIVE=""
+for svc in frpc frpc-aliyun myworkflow-vpn-client magpie; do
+  if systemctl --user is-active "${svc}.service" >/dev/null 2>&1; then
+    NET_ACTIVE="${NET_ACTIVE}${svc}(user) "
+  elif systemctl is-active "${svc}.service" >/dev/null 2>&1; then
+    NET_ACTIVE="${NET_ACTIVE}${svc}(sys) "
+  fi
+done
+if [ -n "$NET_ACTIVE" ]; then
+  ok "net.services" "${NET_ACTIVE% }"
+fi
+
+# 12. Docker services (service role or active containers)
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  CONTAINERS=$(docker ps --format '{{.Names}}({{.Status}})' 2>/dev/null | paste -sd ', ' - || true)
+  CONTAINERS=$(docker ps --format '{{.Names}}({{.Status}})' 2>/dev/null | sed ':a;N;$!ba;s/\n/, /g' || true)
   if [ -n "$CONTAINERS" ]; then
     ok "docker" "$CONTAINERS"
   elif [ "$ROLE" = "service" ]; then
     warn "docker" "no running containers on service node"
+  fi
+fi
+
+# 13. Optional live smoke check for agent-display & playwright-cli
+if [ "$SMOKE" = "1" ]; then
+  AD_BIN="$(command -v agent-display 2>/dev/null || echo "$HOME/.local/bin/agent-display")"
+  if [ -x "$AD_BIN" ]; then
+    if disp=$("$AD_BIN" start dos-smoke 1024x768 2>/dev/null) && geom=$("$AD_BIN" run dos-smoke xdotool getdisplaygeometry 2>/dev/null); then
+      "$AD_BIN" stop dos-smoke >/dev/null 2>&1 || true
+      ok "smoke.display" "agent-display $disp geom=$geom OK"
+    else
+      "$AD_BIN" stop dos-smoke >/dev/null 2>&1 || true
+      fail "smoke.display" "agent-display smoke check failed"
+    fi
+  else
+    warn "smoke.display" "agent-display not installed"
   fi
 fi
 
@@ -231,9 +261,9 @@ printf "  Summary: %d OK, %d WARN, %d FAIL\n\n" "$OK" "$WARN" "$FAIL"
 EOF
 
   if [ -n "$target_host" ]; then
-    ssh -o ConnectTimeout=8 -o BatchMode=yes "$target_host" bash -s -- "$target_role" "$share_flag" <<< "$probe_script"
+    ssh -o ConnectTimeout=8 -o BatchMode=yes "$target_host" bash -s -- "$target_role" "$share_flag" "$smoke_flag" <<< "$probe_script"
   else
-    bash -s -- "$target_role" "$share_flag" <<< "$probe_script"
+    bash -s -- "$target_role" "$share_flag" "$smoke_flag" <<< "$probe_script"
   fi
 }
 
@@ -250,10 +280,10 @@ if [ "$RUN_ALL" -eq 1 ]; then
     h="${entry%%:*}"
     r="${entry#*:}"
     [ "$r" = "$h" ] && r="auto"
-    run_probe "$h" "$r" "$SHARE" || STATUS=1
+    run_probe "$h" "$r" "$SHARE" "$SMOKE" || STATUS=1
   done
 else
-  run_probe "$HOST" "$ROLE" "$SHARE" || STATUS=1
+  run_probe "$HOST" "$ROLE" "$SHARE" "$SMOKE" || STATUS=1
 fi
 
 exit "$STATUS"

@@ -1,0 +1,7 @@
+# DOS baseline user tools managed by mise
+# Copy or merge into ~/.config/mise/config.toml on new nodes
+[tools]
+node = "22"
+pnpm = "latest"
+"aqua:astral-sh/uv" = "latest"
+gh = "latest"
