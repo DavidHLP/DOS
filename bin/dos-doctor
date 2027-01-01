@@ -207,7 +207,9 @@ if command -v tailscale >/dev/null 2>&1; then
     TS_EXP=$(printf "%s" "$TS_JSON" | jq -r '.Self.KeyExpiry // "null"')
     TS_IP=$(printf "%s" "$TS_JSON" | jq -r '.Self.TailscaleIPs[0] // "none"')
     [ "$SHARE" = "1" ] && TS_IP="<redacted-ip>"
-    if [ "$TS_STATE" != "Running" ]; then
+    if [ "$TS_STATE" = "NeedsLogin" ] || [ "$TS_STATE" = "NeedsMachineAuth" ] || [ "$TS_STATE" = "Stopped" ]; then
+      warn "tailscale" "state=$TS_STATE (not joined to tailnet)"
+    elif [ "$TS_STATE" != "Running" ]; then
       fail "tailscale" "state=$TS_STATE"
     elif [ "$TS_EXP" != "null" ] && [ -n "$TS_EXP" ]; then
       warn "tailscale" "Running ($TS_IP), KeyExpiry=$TS_EXP (disable key expiry in Tailscale admin)"
@@ -233,15 +235,31 @@ if [ -n "$NET_ACTIVE" ]; then
 fi
 
 if [ -x /usr/local/bin/dos-space ] || [ -f /etc/dos/AGENTS.md ]; then
-  DOS_UNITS=""
-  for u in dos-firewall.service net-watchdog.timer dos-janitor.timer; do
-    systemctl is-active "$u" >/dev/null 2>&1 && DOS_UNITS="${DOS_UNITS}${u} "
+  DOS_ACTIVE=""
+  DOS_MISSING=""
+  for u in net-watchdog.timer dos-janitor.timer; do
+    if systemctl is-active "$u" >/dev/null 2>&1; then
+      DOS_ACTIVE="${DOS_ACTIVE}${u} "
+    else
+      DOS_MISSING="${DOS_MISSING}${u} "
+    fi
   done
-  systemctl --user is-active dos-spaced.service >/dev/null 2>&1 && DOS_UNITS="${DOS_UNITS}dos-spaced(user) "
-  if [ -n "$DOS_UNITS" ]; then
-    ok "dos.runtime" "${DOS_UNITS% }"
+  if [ -f /etc/systemd/system/dos-firewall.service ]; then
+    if systemctl is-active dos-firewall.service >/dev/null 2>&1; then
+      DOS_ACTIVE="${DOS_ACTIVE}dos-firewall.service "
+    else
+      DOS_MISSING="${DOS_MISSING}dos-firewall.service "
+    fi
+  fi
+  if systemctl --user is-active dos-spaced.service >/dev/null 2>&1; then
+    DOS_ACTIVE="${DOS_ACTIVE}dos-spaced(user) "
   else
-    warn "dos.runtime" "DOS overlay installed but runtime timers/daemons not active"
+    DOS_MISSING="${DOS_MISSING}dos-spaced(user) "
+  fi
+  if [ -z "$DOS_MISSING" ]; then
+    ok "dos.runtime" "${DOS_ACTIVE% }"
+  else
+    warn "dos.runtime" "active=[${DOS_ACTIVE% }] inactive=[${DOS_MISSING% }]"
   fi
   if [ -s /run/dos-kernel-alert ]; then
     warn "kernel.alert" "$(head -n 1 /run/dos-kernel-alert)"
@@ -258,19 +276,41 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   fi
 fi
 
-# 13. Optional live smoke check for agent-display & playwright-cli
+# 13. Optional live smoke check for dos-space / desktop_mcp / agent-display
 if [ "$SMOKE" = "1" ]; then
-  AD_BIN="$(command -v agent-display 2>/dev/null || echo "$HOME/.local/bin/agent-display")"
-  if [ -x "$AD_BIN" ]; then
-    if disp=$("$AD_BIN" start dos-smoke 1024x768 2>/dev/null) && geom=$("$AD_BIN" run dos-smoke xdotool getdisplaygeometry 2>/dev/null); then
-      "$AD_BIN" stop dos-smoke >/dev/null 2>&1 || true
-      ok "smoke.display" "agent-display $disp geom=$geom OK"
+  if [ -x /usr/local/bin/dos-space ] && /usr/local/bin/dos-space ping >/dev/null 2>&1; then
+    if sp_json=$(/usr/local/bin/dos-space acquire dos-smoke 1024x768 2>/dev/null) &&
+       sp_id=$(printf "%s" "$sp_json" | jq -r '.instance_id // empty') &&
+       sp_disp=$(printf "%s" "$sp_json" | jq -r '.display // empty') &&
+       [ -n "$sp_id" ] &&
+       geom=$(DISPLAY="$sp_disp" xdotool getdisplaygeometry 2>/dev/null); then
+      /usr/local/bin/dos-space release "$sp_id" >/dev/null 2>&1 || true
+      ok "smoke.dos-space" "dos-space $sp_disp ($sp_id) geom=$geom OK"
     else
-      "$AD_BIN" stop dos-smoke >/dev/null 2>&1 || true
-      fail "smoke.display" "agent-display smoke check failed"
+      /usr/local/bin/dos-space release dos-smoke >/dev/null 2>&1 || true
+      fail "smoke.dos-space" "dos-space acquire/xdotool smoke failed"
+    fi
+    if [ -x /usr/local/lib/dos/desktop_mcp.py ]; then
+      if printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"system_telemetry","arguments":{}}}\n' \
+           | python3 /usr/local/lib/dos/desktop_mcp.py 2>/dev/null | grep -q '"cpus"'; then
+        ok "smoke.mcp" "desktop_mcp.py system_telemetry RPC OK"
+      else
+        fail "smoke.mcp" "desktop_mcp.py RPC failed"
+      fi
     fi
   else
-    warn "smoke.display" "agent-display not installed"
+    AD_BIN="$(command -v agent-display 2>/dev/null || echo "$HOME/.local/bin/agent-display")"
+    if [ -x "$AD_BIN" ]; then
+      if disp=$("$AD_BIN" start dos-smoke 1024x768 2>/dev/null) && geom=$("$AD_BIN" run dos-smoke xdotool getdisplaygeometry 2>/dev/null); then
+        "$AD_BIN" stop dos-smoke >/dev/null 2>&1 || true
+        ok "smoke.display" "agent-display $disp geom=$geom OK"
+      else
+        "$AD_BIN" stop dos-smoke >/dev/null 2>&1 || true
+        fail "smoke.display" "agent-display smoke check failed"
+      fi
+    else
+      warn "smoke.display" "neither dos-space nor agent-display available"
+    fi
   fi
 fi
 

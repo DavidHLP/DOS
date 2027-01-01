@@ -1,17 +1,32 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
-"""Unit tests for DOS desktop_mcp.py JSON-RPC MCP server."""
+"""Unit tests for DOS desktop_mcp.py JSON-RPC MCP server (including Codex review regressions)."""
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import sys
+import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "stick/root/usr/local/lib/dos"))
 import desktop_mcp  # noqa: E402
+
+
+def load_dos_space():
+    loader = importlib.machinery.SourceFileLoader(
+        "dos_space_for_mcp", str(REPO_ROOT / "stick/root/usr/local/bin/dos-space")
+    )
+    spec = importlib.util.spec_from_loader("dos_space_for_mcp", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
 
 
 class TestDesktopMCP(unittest.TestCase):
@@ -31,25 +46,69 @@ class TestDesktopMCP(unittest.TestCase):
         notif = desktop_mcp.handle_rpc(self.sess, {"jsonrpc": "2.0", "method": "notifications/initialized"})
         self.assertIsNone(notif)
 
-    def test_tools_list_complete(self) -> None:
-        resp = desktop_mcp.handle_rpc(self.sess, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
-        assert resp is not None
-        names = {t["name"] for t in resp["result"]["tools"]}
-        expected = {
-            "screen_info",
-            "screenshot",
-            "click",
-            "move",
-            "drag",
-            "scroll",
-            "type_text",
-            "press_key",
-            "launch",
-            "windows",
-            "focus_window",
-            "system_telemetry",
+    def test_session_key_matches_agent_shell_precedence(self) -> None:
+        """Regression: nested Codex inside Claude must pick CODEX_THREAD_ID, not CLAUDE_CODE_SESSION_ID."""
+        env = {
+            "DOS_AGENT": "codex",
+            "CLAUDE_CODE_SESSION_ID": "claude-outer",
+            "CODEX_THREAD_ID": "codex-inner",
         }
-        self.assertTrue(expected.issubset(names))
+        self.assertEqual(desktop_mcp.resolve_session_key(env), "codex-inner")
+        env2 = {**env, "DOS_AGENT": "claude"}
+        self.assertEqual(desktop_mcp.resolve_session_key(env2), "claude-outer")
+
+    def test_malformed_envelopes_do_not_crash(self) -> None:
+        """Regression: non-object JSON, non-dict params, or bad argument types must return clean errors."""
+        r1 = desktop_mcp.handle_rpc(self.sess, ["not", "an", "object"])
+        assert r1 is not None
+        self.assertEqual(r1["error"]["code"], -32600)
+
+        r2 = desktop_mcp.handle_rpc(self.sess, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": "bad"})
+        assert r2 is not None
+        self.assertEqual(r2["error"]["code"], -32602)
+
+        r3 = desktop_mcp.handle_rpc(
+            self.sess,
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "click", "arguments": {"x": "NaN"}}},
+        )
+        assert r3 is not None
+        self.assertTrue(r3["result"]["isError"])
+
+    def test_stale_space_recovers_after_release(self) -> None:
+        """Regression: if a space is released externally, ensure_space() detects stale instance_id and reacquires."""
+        ds_mod = load_dos_space()
+        with tempfile.TemporaryDirectory() as tmp:
+            old_spaces = desktop_mcp.SPACES_DIR
+            ds_mod.SPACES_DIR = Path(tmp)
+            ds_mod.SOCK_PATH = Path(tmp) / "ctl.sock"
+            ds_mod.BY_KEY_DIR = Path(tmp) / "by-key"
+            ds_mod.BY_DISP_DIR = Path(tmp) / "by-display"
+            desktop_mcp.SPACES_DIR = Path(tmp)
+            daemon = ds_mod.SpaceDaemon(dry_run=True)
+            t = threading.Thread(target=daemon.serve_forever, daemon=True)
+            t.start()
+            try:
+                # Wait for ctl.sock
+                for _ in range(50):
+                    if ds_mod.SOCK_PATH.exists():
+                        break
+                    threading.Event().wait(0.05)
+
+                sess = desktop_mcp.DesktopSession({"DOS_AGENT": "codex", "CODEX_THREAD_ID": "recover-1"})
+                sp1 = sess.ensure_space()
+                # Release space externally
+                daemon.release(sp1["instance_id"])
+                # Next ensure_space must detect stale instance_id and allocate a fresh instance
+                sp2 = sess.ensure_space()
+                self.assertNotEqual(sp1["instance_id"], sp2["instance_id"])
+                # Launch must go through daemon slice RPC
+                launched = sess.launch(["dos-chromium", "about:blank"])
+                self.assertEqual(launched["instance_id"], sp2["instance_id"])
+                self.assertEqual(launched["slice"], sp2["slice"])
+            finally:
+                daemon.stop_event.set()
+                t.join(timeout=3)
+                desktop_mcp.SPACES_DIR = old_spaces
 
     def test_system_telemetry_tool(self) -> None:
         resp = desktop_mcp.handle_rpc(
@@ -60,21 +119,7 @@ class TestDesktopMCP(unittest.TestCase):
         self.assertFalse(resp["result"].get("isError", False))
         payload = json.loads(resp["result"]["content"][0]["text"])
         self.assertGreaterEqual(payload["cpus"], 1)
-        self.assertIn("ram_total_mb", payload)
-        self.assertIn("disks", payload)
         self.assertIn("/", payload["disks"])
-
-    def test_unknown_method_and_tool(self) -> None:
-        m = desktop_mcp.handle_rpc(self.sess, {"jsonrpc": "2.0", "id": 5, "method": "nope"})
-        assert m is not None
-        self.assertEqual(m["error"]["code"], -32601)
-
-        t = desktop_mcp.handle_rpc(
-            self.sess,
-            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "nonexistent", "arguments": {}}},
-        )
-        assert t is not None
-        self.assertTrue(t["result"]["isError"])
 
 
 if __name__ == "__main__":

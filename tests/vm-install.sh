@@ -2,15 +2,17 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 # Automated QEMU/KVM bare-metal ISO installation acceptance test harness.
-# Requirements: qemu-system-x86_64, OVMF (/usr/share/edk2/x64/OVMF.4m.fd), mkarchiso, 8 GiB free RAM, 45 GiB disk.
+# Requirements: qemu-system-x86_64, OVMF, mkarchiso, 8 GiB free RAM, 45 GiB disk.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 VM_DIR="$SCRIPT_DIR/.cache/vm-test"
+ISO_DIR="$VM_DIR/isos"
 SSH_PORT="${DOS_VM_SSH_PORT:-22222}"
+INSTALL_TIMEOUT="${DOS_VM_INSTALL_TIMEOUT:-1200}"
 
-for dep in qemu-system-x86_64 qemu-img ssh-keygen; do
+for dep in qemu-system-x86_64 qemu-img ssh-keygen timeout; do
   if ! command -v "$dep" >/dev/null 2>&1; then
     echo "Missing dependency: $dep" >&2
     exit 1
@@ -23,11 +25,12 @@ for p in /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/OVMF/OVMF_CODE_4M.fd /us
 done
 [ -n "$OVMF_CODE" ] || { echo "OVMF UEFI firmware not found" >&2; exit 1; }
 
-mkdir -p "$VM_DIR"
+mkdir -p "$VM_DIR" "$ISO_DIR"
 TEST_KEY="$VM_DIR/test_id_ed25519"
 [ -f "$TEST_KEY" ] || ssh-keygen -q -t ed25519 -N "" -f "$TEST_KEY"
 
-echo "=== [1/4] Building test DOS ISO ==="
+echo "=== [1/4] Building isolated test DOS ISO into $ISO_DIR ==="
+DOS_ISO_OUT_DIR="$ISO_DIR" \
 DOS_HOME="$VM_DIR/dos-home" \
 DOS_USER="dosvm" \
 DOS_HOSTNAME="dos-vm" \
@@ -36,13 +39,14 @@ DOS_ERASE_DISK="yes" \
 SSH_KEYS_FILE="${TEST_KEY}.pub" \
   "$REPO_ROOT/stick/build.sh"
 
-ISO=$(ls -t "$REPO_ROOT/stick/.cache/"dos-*.iso | head -n 1)
+ISO=$(cat "$ISO_DIR/latest-dos-vm.path")
+[ -f "$ISO" ] || { echo "Expected ISO not found: $ISO" >&2; exit 1; }
 DISK="$VM_DIR/dos-vm.qcow2"
 rm -f "$DISK"
 qemu-img create -f qcow2 "$DISK" 40G
 
-echo "=== [2/4] Booting bare-metal installer in QEMU/KVM ==="
-qemu-system-x86_64 \
+echo "=== [2/4] Booting bare-metal installer in QEMU/KVM (timeout=${INSTALL_TIMEOUT}s) ==="
+timeout "$INSTALL_TIMEOUT" qemu-system-x86_64 \
   -enable-kvm -cpu host -smp 4 -m 8192 \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
   -drive file="$DISK",format=qcow2,if=virtio \
@@ -84,6 +88,7 @@ dos space ping
 sudo -n true
 test "$(sysctl -n kernel.panic)" = "10"
 findmnt -no FSTYPE /tmp | grep -qx btrfs
+test -f /boot/dos-installed-build-id
 dos doctor --smoke
 '
 echo "PASS: DOS bare-metal VM install acceptance test succeeded."

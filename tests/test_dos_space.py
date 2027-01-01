@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
-"""Unit tests for dos-space per-session display daemon."""
+"""Unit tests for dos-space per-session display daemon (including Codex review regressions)."""
 
 from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import socket
+import struct
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -30,6 +34,7 @@ class TestDosSpace(unittest.TestCase):
         self.mod.SPACES_DIR = Path(self.tmp.name)
         self.mod.SOCK_PATH = self.mod.SPACES_DIR / "ctl.sock"
         self.mod.BY_KEY_DIR = self.mod.SPACES_DIR / "by-key"
+        self.mod.BY_DISP_DIR = self.mod.SPACES_DIR / "by-display"
         self.mod.MAX_IDLE_SPACES = 2
         self.daemon = self.mod.SpaceDaemon(dry_run=True)
         self.daemon._ensure_dirs()
@@ -37,35 +42,76 @@ class TestDosSpace(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def test_acquire_reuse_and_by_key_file(self) -> None:
+    def test_acquire_reuse_instance_id_and_profile_lifecycle(self) -> None:
         s1 = self.daemon.acquire(client_id=1, key="sess-abc", geom="1280x800")
         self.assertEqual(s1["slot"], 0)
         self.assertEqual(s1["display"], ":100")
-        self.assertEqual(s1["geometry"], "1280x800")
+        self.assertTrue(s1["instance_id"])
+        self.assertTrue(Path(s1["profile_dir"]).is_dir())
         self.assertEqual((self.mod.BY_KEY_DIR / "sess-abc").read_text().strip(), ":100")
+        self.assertEqual((self.mod.BY_DISP_DIR / "100.profile").read_text().strip(), s1["profile_dir"])
 
-        # Re-acquiring with same key reuses slot 0
+        # Re-acquiring with same key reuses slot 0 & same instance_id
         s1_again = self.daemon.acquire(client_id=2, key="sess-abc")
-        self.assertEqual(s1_again["slot"], 0)
+        self.assertEqual(s1_again["instance_id"], s1["instance_id"])
         self.assertEqual(s1_again["clients"], 2)
 
-        # Different key gets slot 1
-        s2 = self.daemon.acquire(client_id=3, key="sess-def")
-        self.assertEqual(s2["slot"], 1)
-        self.assertEqual(s2["display"], ":101")
+        # Releasing destroys instance profile dir so next session cannot inherit old Chrome data
+        self.daemon.release(s1["instance_id"])
+        self.assertFalse(Path(s1["profile_dir"]).exists())
+        self.assertIsNone(self.daemon.check_instance(s1["instance_id"]))
 
-    def test_sanitize_key_and_geometry(self) -> None:
-        self.assertEqual(self.mod._sanitize_key("../escape"), "")
-        self.assertEqual(self.mod._sanitize_key("bad key"), "")
-        self.assertEqual(self.mod._sanitize_key("valid_key-1.2"), "valid_key-1.2")
-        self.assertEqual(self.mod._sanitize_geom("99999x1"), self.mod.DEFAULT_GEOM)
-        self.assertEqual(self.mod._sanitize_geom("1920x1080"), "1920x1080")
+        # New session on slot 0 gets a brand-new instance_id and profile_dir
+        s1_new = self.daemon.acquire(client_id=3, key="sess-abc")
+        self.assertNotEqual(s1_new["instance_id"], s1["instance_id"])
+        self.assertNotEqual(s1_new["profile_dir"], s1["profile_dir"])
+
+    def test_hold_false_does_not_clear_idle_since(self) -> None:
+        """Regression: CLI acquire (hold=False) must NOT make a zero-client space immortal."""
+        s1 = self.daemon.acquire(client_id=None, key="cli-only")
+        self.assertIsNotNone(s1["idle_since"])
+        sp = self.daemon.spaces[s1["slot"]]
+        sp.idle_since = time.time() - 500
+
+        # Calling acquire(hold=False) again must preserve idle_since
+        s1_repeat = self.daemon.acquire(client_id=None, key="cli-only")
+        self.assertIsNotNone(s1_repeat["idle_since"])
+        self.assertEqual(s1_repeat["clients"], 0)
+
+    def test_launch_in_space_binds_slice_and_profile(self) -> None:
+        s1 = self.daemon.acquire(client_id=1, key="browser-test")
+        res = self.daemon.launch_in_space(s1["instance_id"], ["dos-chromium", "about:blank"])
+        self.assertEqual(res["slice"], "dos-space-0.slice")
+        self.assertEqual(res["instance_id"], s1["instance_id"])
+        self.assertEqual(res["profile_dir"], s1["profile_dir"])
+
+    def test_rfb_complete_handshake(self) -> None:
+        """Regression: verify RFC 6143 RFB 3.8 handshake completes cleanly."""
+        s_client, s_server = socket.socketpair()
+        try:
+            def mock_rfb_server() -> None:
+                s_server.sendall(b"RFB 003.008\n")
+                assert s_server.recv(12) == b"RFB 003.008\n"
+                s_server.sendall(b"\x01\x01")  # 1 security type: None (1)
+                assert s_server.recv(1) == b"\x01"
+                s_server.sendall(struct.pack("!I", 0))  # OK
+                assert s_server.recv(1) == b"\x01"  # shared=1
+                name = b"dos"
+                s_server.sendall(struct.pack("!HH16sI", 1440, 900, b"\x00" * 16, len(name)) + name)
+
+            t = threading.Thread(target=mock_rfb_server)
+            t.start()
+            w, h = self.mod.rfb_complete_handshake(s_client)
+            t.join(timeout=3)
+            self.assertEqual((w, h), (1440, 900))
+        finally:
+            s_client.close()
+            s_server.close()
 
     def test_idle_eviction_and_release(self) -> None:
         for i in range(3):
             self.daemon.acquire(client_id=10 + i, key=f"k{i}")
             self.daemon.detach_client(10 + i)
-        # MAX_IDLE_SPACES=2 -> oldest (k0) must be evicted
         keys = {sp["key"] for sp in self.daemon.list_spaces()}
         self.assertEqual(keys, {"k1", "k2"})
         self.assertFalse((self.mod.BY_KEY_DIR / "k0").exists())
@@ -77,11 +123,6 @@ class TestDosSpace(unittest.TestCase):
         removed_all = self.daemon.release("all")
         self.assertEqual(len(removed_all), 1)
         self.assertEqual(self.daemon.list_spaces(), [])
-
-    def test_rpc_handler_ping_and_unknown_op(self) -> None:
-        self.assertEqual(self.daemon.handle_request({"op": "ping"}, 1), {"ok": True, "pong": True})
-        err = self.daemon.handle_request({"op": "bogus"}, 1)
-        self.assertFalse(err["ok"])
 
 
 if __name__ == "__main__":

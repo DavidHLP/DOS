@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
-# Per-space isolated Chromium/Chrome wrapper for parallel agents.
+# Per-space instance-scoped Chromium/Chrome wrapper for parallel agents.
 set -euo pipefail
 
 BIN=""
@@ -16,9 +16,22 @@ if [ -z "$BIN" ]; then
   exit 127
 fi
 
-DISP_TAG="${DISPLAY:-headless}"
-DISP_TAG="${DISP_TAG//[^A-Za-z0-9_.-]/_}"
-PROFILE_DIR="${DOS_CHROME_PROFILE_DIR:-/tmp/dos-chrome-${USER:-agent}-${DISP_TAG}}"
+# Prefer space-instance profile dir managed by dos-space (destroyed with the space)
+PROFILE_DIR="${DOS_CHROME_PROFILE_DIR:-}"
+if [ -z "$PROFILE_DIR" ] && [[ "${DISPLAY:-}" =~ ^:([0-9]+)$ ]]; then
+  DNUM="${BASH_REMATCH[1]}"
+  SPACES_DIR="${DOS_SPACES_DIR:-/tmp/dos-spaces}"
+  if [ -O "$SPACES_DIR" ] && [ ! -L "$SPACES_DIR" ] && [ -r "$SPACES_DIR/by-display/${DNUM}.profile" ]; then
+    read -r PROFILE_DIR < "$SPACES_DIR/by-display/${DNUM}.profile" || true
+  fi
+fi
+
+EPHEMERAL_DIR=""
+if [ -z "$PROFILE_DIR" ]; then
+  EPHEMERAL_DIR=$(mktemp -d /tmp/dos-chrome-ephemeral.XXXXXX)
+  PROFILE_DIR="$EPHEMERAL_DIR"
+  trap 'rm -rf "$EPHEMERAL_DIR"' EXIT
+fi
 mkdir -p "$PROFILE_DIR"
 
 HAS_USER_DATA=0
@@ -39,4 +52,8 @@ ARGS=(
 )
 [ "$HAS_USER_DATA" -eq 0 ] && ARGS+=("--user-data-dir=$PROFILE_DIR")
 
-exec "$BIN" "${ARGS[@]}" "$@"
+if [ -n "$EPHEMERAL_DIR" ]; then
+  "$BIN" "${ARGS[@]}" "$@"
+else
+  exec "$BIN" "${ARGS[@]}" "$@"
+fi

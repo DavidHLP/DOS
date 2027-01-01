@@ -34,7 +34,7 @@ Options:
   --disable-nvidia     Persistently blacklist NVIDIA & enable PCIe D3cold power-down
   --install-ssh-route  Install profiles/net-cn/ssh-route to ~/.ssh/ssh-route
   --clear-mise-cache   Run `mise cache clear`
-  --dry-run            Show actions without making changes
+  --dry-run            Show actions without making changes (zero remote side effects)
   -h, --help           Show this help
 USAGE
 }
@@ -84,6 +84,7 @@ if [ "$RUN_ALL" -eq 1 ]; then
     [ "$SKIP_SYSTEM" -eq 1 ] && args+=(--skip-system)
     [ "$SKIP_USER" -eq 1 ] && args+=(--skip-user)
     [ "$DISABLE_NVIDIA" -eq 1 ] && args+=(--disable-nvidia)
+    [ "$INSTALL_SSH_ROUTE" -eq 1 ] && args+=(--install-ssh-route)
     [ "$CLEAR_MISE_CACHE" -eq 1 ] && args+=(--clear-mise-cache)
     [ "$DRY_RUN" -eq 1 ] && args+=(--dry-run)
     printf "=== dos-apply: %s (role=%s) ===\n" "$h" "$r"
@@ -92,15 +93,21 @@ if [ "$RUN_ALL" -eq 1 ]; then
   exit "$STATUS"
 fi
 
-# Remote execution wrapper
+# Remote execution wrapper (forwards ALL flags; dry-run exits early with zero remote temp dirs/tar!)
 if [ -n "$HOST" ]; then
   REMOTE_ARGS=(--role "$ROLE")
   [ "$DEDICATED" -eq 1 ] && REMOTE_ARGS+=(--dedicated)
   [ "$SKIP_SYSTEM" -eq 1 ] && REMOTE_ARGS+=(--skip-system)
   [ "$SKIP_USER" -eq 1 ] && REMOTE_ARGS+=(--skip-user)
   [ "$DISABLE_NVIDIA" -eq 1 ] && REMOTE_ARGS+=(--disable-nvidia)
+  [ "$INSTALL_SSH_ROUTE" -eq 1 ] && REMOTE_ARGS+=(--install-ssh-route)
   [ "$CLEAR_MISE_CACHE" -eq 1 ] && REMOTE_ARGS+=(--clear-mise-cache)
-  [ "$DRY_RUN" -eq 1 ] && REMOTE_ARGS+=(--dry-run)
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf "[dos-apply] [dry-run] would transfer DOS payload to %s and run: dos-apply %s\n" \
+      "$HOST" "${REMOTE_ARGS[*]}"
+    exit 0
+  fi
 
   REMOTE_TMP=$(ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" 'mktemp -d /tmp/dos-apply.XXXXXX')
   trap 'ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" "rm -rf \"$REMOTE_TMP\"" 2>/dev/null || true' EXIT
@@ -118,60 +125,13 @@ run() {
   fi
 }
 
-apply_user() {
-  log "Applying user-level configuration (role=$ROLE)..."
-
-  run mkdir -p "$HOME/.local/bin"
-  run install -m 0755 "$REPO_ROOT/bin/agent-display" "$HOME/.local/bin/agent-display"
-
-  if [ "$INSTALL_SSH_ROUTE" -eq 1 ]; then
-    run mkdir -p "$HOME/.ssh"
-    run chmod 0700 "$HOME/.ssh"
-    run install -m 0755 "$REPO_ROOT/profiles/net-cn/ssh-route" "$HOME/.ssh/ssh-route"
-  fi
-
-  local limits_src=""
-  case "$ROLE" in
-    service) limits_src="$REPO_ROOT/profiles/role-service/t3code-limits.conf" ;;
-    dev)     limits_src="$REPO_ROOT/profiles/role-dev/t3code-limits.conf" ;;
-    vps)     limits_src="$REPO_ROOT/profiles/role-vps/t3code-limits.conf" ;;
-  esac
-
-  if [ -n "$limits_src" ] && systemctl --user list-unit-files t3code.service >/dev/null 2>&1; then
-    run mkdir -p "$HOME/.config/systemd/user/t3code.service.d"
-    run install -m 0644 "$limits_src" "$HOME/.config/systemd/user/t3code.service.d/10-limits.conf"
-    run systemctl --user daemon-reload
-    local m_high m_max m_swap
-    m_high=$(awk -F= '/^MemoryHigh=/{print $2}' "$limits_src")
-    m_max=$(awk -F= '/^MemoryMax=/{print $2}' "$limits_src")
-    m_swap=$(awk -F= '/^MemorySwapMax=/{print $2}' "$limits_src")
-    if systemctl --user is-active t3code.service >/dev/null 2>&1; then
-      run systemctl --user set-property --runtime t3code.service \
-        "MemoryHigh=$m_high" "MemoryMax=$m_max" "MemorySwapMax=$m_swap"
-    fi
-  fi
-
-  # Enable dos-spaced if installed
-  if [ -f /etc/systemd/user/dos-spaced.service ]; then
-    run systemctl --user daemon-reload
-    run systemctl --user enable --now dos-spaced.service
-  fi
-
-  if command -v mise >/dev/null 2>&1 && ! command -v pnpm >/dev/null 2>&1; then
-    run mise use -g pnpm@latest
-  fi
-
-  if [ "$CLEAR_MISE_CACHE" -eq 1 ] && command -v mise >/dev/null 2>&1; then
-    run mise cache clear
-  fi
-}
-
 apply_system() {
   log "Applying system-level DOS overlay (role=$ROLE, dedicated=$DEDICATED, disable_nvidia=$DISABLE_NVIDIA)..."
 
   local SUDO="sudo"
   [ "$(id -u)" -eq 0 ] && SUDO=""
   local ROOT_SRC="$REPO_ROOT/stick/root"
+  local TARGET_USER="${SUDO_USER:-$(whoami)}"
 
   # 1. Install DOS binaries, MCP server, agent-shell, and sbin daemons
   run $SUDO mkdir -p /usr/local/bin /usr/local/sbin /usr/local/lib/dos /usr/local/share/dos /etc/dos /var/lib/dos
@@ -188,6 +148,18 @@ apply_system() {
   done
   run $SUDO install -m 0644 "$ROOT_SRC/usr/local/share/dos/guide.txt" /usr/local/share/dos/guide.txt
   run $SUDO install -m 0644 "$REPO_ROOT/VERSION" /etc/dos/version
+
+  # Write unified runtime state (/etc/dos/settings + /var/lib/dos/done) so watchdogs & CLI match bare-metal path
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf "  [dry-run] write /etc/dos/settings (DOS_USER=%s DOS_ROLE=%s) and /var/lib/dos/done\n" "$TARGET_USER" "$ROLE"
+  else
+    $SUDO tee /etc/dos/settings >/dev/null <<EOF
+DOS_USER=${TARGET_USER}
+DOS_ROLE=${ROLE}
+DOS_TUNNEL_UNITS="frpc frpc-aliyun frpc-stcp myworkflow-vpn-client headless-vpn"
+EOF
+    $SUDO touch /var/lib/dos/done
+  fi
 
   # 2. Agent-first system configs (AGENTS.md, gitconfig, profile, hooks, tmux, GTK dark, limits, battery)
   run $SUDO install -m 0644 "$ROOT_SRC/etc/dos/AGENTS.md" /etc/dos/AGENTS.md
@@ -268,7 +240,7 @@ apply_system() {
     local has_luks=0
     lsblk -no FSTYPE 2>/dev/null | grep -qi "crypto_LUKS" && has_luks=1 || true
     if [ "$has_luks" -eq 1 ]; then
-      log "WARNING: LUKS2 root detected! Installing dedicated sysctl/watchdog will auto-reboot on panic and stop at LUKS prompt unless unencrypted or TPM2-enrolled."
+      log "WARNING: LUKS2 root detected! Dedicated sysctl/watchdog will auto-reboot on panic and stop at LUKS prompt unless unencrypted or TPM2-enrolled."
     fi
     run $SUDO install -m 0440 "$ROOT_SRC/etc/sudoers.d/90-dos" /etc/sudoers.d/90-dos
     run $SUDO install -m 0644 "$ROOT_SRC/etc/sysctl.d/90-dos.conf" /etc/sysctl.d/90-dos.conf
@@ -318,7 +290,59 @@ apply_system() {
   run $SUDO systemctl enable --now dos-kernel-check.service net-watchdog.timer dos-janitor.timer
 }
 
-[ "$SKIP_USER" -eq 0 ] && apply_user
+apply_user() {
+  log "Applying user-level configuration (role=$ROLE)..."
+
+  run mkdir -p "$HOME/.local/bin"
+  run install -m 0755 "$REPO_ROOT/bin/agent-display" "$HOME/.local/bin/agent-display"
+
+  if [ "$INSTALL_SSH_ROUTE" -eq 1 ]; then
+    run mkdir -p "$HOME/.ssh"
+    run chmod 0700 "$HOME/.ssh"
+    run install -m 0755 "$REPO_ROOT/profiles/net-cn/ssh-route" "$HOME/.ssh/ssh-route"
+  fi
+
+  local limits_src=""
+  case "$ROLE" in
+    service) limits_src="$REPO_ROOT/profiles/role-service/t3code-limits.conf" ;;
+    dev)     limits_src="$REPO_ROOT/profiles/role-dev/t3code-limits.conf" ;;
+    vps)     limits_src="$REPO_ROOT/profiles/role-vps/t3code-limits.conf" ;;
+  esac
+
+  if [ -n "$limits_src" ] && systemctl --user list-unit-files t3code.service >/dev/null 2>&1; then
+    run mkdir -p "$HOME/.config/systemd/user/t3code.service.d"
+    run install -m 0644 "$limits_src" "$HOME/.config/systemd/user/t3code.service.d/10-limits.conf"
+    run systemctl --user daemon-reload
+    local m_high m_max m_swap
+    m_high=$(awk -F= '/^MemoryHigh=/{print $2}' "$limits_src")
+    m_max=$(awk -F= '/^MemoryMax=/{print $2}' "$limits_src")
+    m_swap=$(awk -F= '/^MemorySwapMax=/{print $2}' "$limits_src")
+    if systemctl --user is-active t3code.service >/dev/null 2>&1; then
+      run systemctl --user set-property --runtime t3code.service \
+        "MemoryHigh=$m_high" "MemoryMax=$m_max" "MemorySwapMax=$m_swap"
+    fi
+  fi
+
+  # Enable DOS user daemon & update timer (installed by apply_system right before apply_user!)
+  if [ -f /etc/systemd/user/dos-spaced.service ]; then
+    run systemctl --user daemon-reload
+    run systemctl --user enable --now dos-spaced.service
+  fi
+  if [ -f /etc/systemd/user/dos-update-agents.timer ]; then
+    run systemctl --user enable --now dos-update-agents.timer
+  fi
+
+  if command -v mise >/dev/null 2>&1 && ! command -v pnpm >/dev/null 2>&1; then
+    run mise use -g pnpm@latest
+  fi
+
+  if [ "$CLEAR_MISE_CACHE" -eq 1 ] && command -v mise >/dev/null 2>&1; then
+    run mise cache clear
+  fi
+}
+
+# System FIRST, then User — so newly installed /etc/systemd/user units activate on first run!
 [ "$SKIP_SYSTEM" -eq 0 ] && apply_system
+[ "$SKIP_USER" -eq 0 ] && apply_user
 
 log "Done."

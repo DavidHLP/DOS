@@ -3,9 +3,10 @@
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 """DOS Desktop & Telemetry MCP Server (pure Python stdlib, JSON-RPC 2.0 over stdio).
 
-Gives Claude Code, Codex, and T3 Code direct per-session computer-use controls
-backed by `dos-space` (isolated Xvnc + OpenBox + cgroup slice) plus fast host
-telemetry so agents can self-throttle builds and tests.
+- Uses identical session-key precedence to `agent-shell.sh` (`DOS_AGENT`).
+- Verifies space liveness by `instance_id` on every call; auto-recovers if daemon restarts or space was released.
+- Launches GUI apps through `dos-space` `launch` RPC so browsers enter `dos-space-N.slice` (6G memory cap).
+- Strictly validates all JSON-RPC envelopes and arguments without crashing the server loop.
 """
 
 from __future__ import annotations
@@ -19,12 +20,11 @@ import stat
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "dos-desktop", "version": "0.2.0"}
+SERVER_INFO = {"name": "dos-desktop", "version": "0.2.1"}
 SPACES_DIR = Path(os.environ.get("DOS_SPACES_DIR", "/tmp/dos-spaces"))
 SHARED_DISPLAY = os.environ.get("DOS_DISPLAY", "")
 
@@ -34,7 +34,7 @@ SCROLL_MAP = {"up": "4", "down": "5", "left": "6", "right": "7"}
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "screen_info",
-        "description": "Allocate (or reuse) this session's private isolated X11 screen and return its DISPLAY, geometry, and VNC port. Call before launching GUI apps from shell.",
+        "description": "Allocate (or reuse) this session's private isolated X11 screen and return its DISPLAY, instance_id, slice, geometry, and VNC port.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -119,7 +119,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "launch",
-        "description": "Launch a GUI application detached inside this session's isolated screen (e.g. command=['dos-chromium', 'https://example.com']).",
+        "description": "Launch a GUI application inside this session's cgroup-limited slice (`dos-space-N.slice`, 6G cap).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -144,56 +144,97 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "system_telemetry",
-        "description": "Return compact host telemetry (CPU cores, loadavg, PSI pressure, free RAM, disk space, temperatures) so the agent can choose safe concurrency.",
+        "description": "Return compact host telemetry (CPU cores, loadavg, PSI pressure, free RAM, disk space, temperatures).",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
 
 
+def resolve_session_key(env: dict[str, str] | None = None) -> str:
+    """Match agent-shell.sh session precedence exactly so nested Claude/Codex agents never diverge."""
+    e = env if env is not None else os.environ
+    agent = e.get("DOS_AGENT", "")
+    if agent == "claude":
+        key = e.get("CLAUDE_CODE_SESSION_ID", "")
+    elif agent == "codex":
+        key = e.get("CODEX_THREAD_ID", "")
+    else:
+        key = e.get("CLAUDE_CODE_SESSION_ID") or e.get("CODEX_THREAD_ID") or ""
+    return key or f"pid-{os.getpid()}"
+
+
 class DesktopSession:
-    def __init__(self) -> None:
+    def __init__(self, env: dict[str, str] | None = None) -> None:
         self.lock = threading.Lock()
         self.input_lock = threading.Lock()
         self.conn: socket.socket | None = None
         self.conn_io: Any = None
         self.space: dict[str, Any] = {}
-        self.session_key = (
-            os.environ.get("CLAUDE_CODE_SESSION_ID")
-            or os.environ.get("CODEX_THREAD_ID")
-            or f"pid-{os.getpid()}"
-        )
+        self.session_key = resolve_session_key(env)
+
+    def _close_conn_locked(self) -> None:
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except OSError:
+                pass
+        self.conn = None
+        self.conn_io = None
+        self.space = {}
+
+    def _rpc_locked(self, req: dict[str, Any]) -> dict[str, Any]:
+        assert self.conn_io is not None
+        self.conn_io.write((json.dumps(req) + "\n").encode("utf-8"))
+        raw = self.conn_io.readline()
+        if not raw:
+            raise ConnectionResetError("dos-spaced closed connection")
+        return json.loads(raw.decode("utf-8", errors="replace"))
+
+    def _connect_locked(self) -> None:
+        if SPACES_DIR.exists():
+            st = os.lstat(SPACES_DIR)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                raise RuntimeError(f"{SPACES_DIR} is not owned by uid {os.getuid()}")
+        sock_path = SPACES_DIR / "ctl.sock"
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(15.0)
+        try:
+            conn.connect(str(sock_path))
+        except OSError as exc:
+            conn.close()
+            raise RuntimeError(
+                f"dos-spaced is not reachable at {sock_path} ({exc}). "
+                "Start it with `systemctl --user start dos-spaced.service`."
+            ) from None
+        self.conn = conn
+        self.conn_io = conn.makefile("rwb", buffering=0)
 
     def ensure_space(self, geometry: str = "") -> dict[str, Any]:
         if SHARED_DISPLAY:
             return {"display": SHARED_DISPLAY, "shared": True}
         with self.lock:
-            if self.space and self.conn is not None:
-                return self.space
-            if SPACES_DIR.exists():
-                st = os.lstat(SPACES_DIR)
-                if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-                    raise RuntimeError(f"{SPACES_DIR} is not owned by uid {os.getuid()}")
-            sock_path = SPACES_DIR / "ctl.sock"
-            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            conn.settimeout(15.0)
+            # Verify existing cached space is still alive and matches instance_id
+            if self.space and self.conn is not None and self.space.get("instance_id"):
+                try:
+                    chk = self._rpc_locked({"op": "check", "instance_id": self.space["instance_id"]})
+                    if chk.get("ok") and chk.get("space"):
+                        self.space = chk["space"]
+                        return self.space
+                except (OSError, json.JSONDecodeError, ValueError):
+                    pass
+                self._close_conn_locked()
+
+            self._connect_locked()
             try:
-                conn.connect(str(sock_path))
-            except OSError as exc:
-                conn.close()
-                raise RuntimeError(
-                    f"dos-spaced is not reachable at {sock_path} ({exc}). "
-                    "Start it with `systemctl --user start dos-spaced.service`."
-                ) from None
-            io = conn.makefile("rwb", buffering=0)
-            req = {"op": "acquire", "key": self.session_key, "geometry": geometry, "hold": True}
-            io.write((json.dumps(req) + "\n").encode("utf-8"))
-            line = io.readline().decode("utf-8", errors="replace").strip()
-            resp = json.loads(line)
-            if not resp.get("ok"):
-                conn.close()
+                resp = self._rpc_locked(
+                    {"op": "acquire", "key": self.session_key, "geometry": geometry, "hold": True}
+                )
+            except Exception:
+                self._close_conn_locked()
+                raise
+            if not resp.get("ok") or not resp.get("space"):
+                self._close_conn_locked()
                 raise RuntimeError(resp.get("error", "failed to acquire space"))
-            self.conn = conn
-            self.conn_io = io
             self.space = resp["space"]
             return self.space
 
@@ -201,6 +242,10 @@ class DesktopSession:
         sp = self.ensure_space()
         env = os.environ.copy()
         env["DISPLAY"] = sp["display"]
+        if sp.get("profile_dir"):
+            env["DOS_CHROME_PROFILE_DIR"] = sp["profile_dir"]
+        if sp.get("instance_id"):
+            env["DOS_SPACE_ID"] = sp["instance_id"]
         return env
 
     def _xdotool(self, *args: str) -> str:
@@ -231,17 +276,27 @@ class DesktopSession:
 
     def launch(self, command: list[str]) -> dict[str, Any]:
         sp = self.ensure_space()
-        env = os.environ.copy()
-        env["DISPLAY"] = sp["display"]
-        proc = subprocess.Popen(
-            command,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        return {"pid": proc.pid, "display": sp["display"], "command": command}
+        if SHARED_DISPLAY:
+            env = os.environ.copy()
+            env["DISPLAY"] = sp["display"]
+            proc = subprocess.Popen(
+                command,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {"pid": proc.pid, "display": sp["display"], "command": command}
+
+        # Launch via dos-space daemon so child process runs inside dos-space-N.slice (6G memory cap)
+        with self.lock:
+            resp = self._rpc_locked(
+                {"op": "launch", "instance_id": sp["instance_id"], "command": command}
+            )
+            if not resp.get("ok"):
+                raise RuntimeError(resp.get("error", "launch failed"))
+            return resp["launch"]
 
     def windows(self) -> list[dict[str, str]]:
         out = self._xdotool("search", "--onlyvisible", "--name", ".*")
@@ -315,7 +370,15 @@ def collect_telemetry() -> dict[str, Any]:
     }
 
 
+def _req_int(args: dict[str, Any], field: str) -> int:
+    if field not in args or isinstance(args[field], bool):
+        raise ValueError(f"missing or invalid integer field: {field}")
+    return int(args[field])
+
+
 def call_tool(sess: DesktopSession, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        raise ValueError("tool arguments must be a JSON object")
     if name == "system_telemetry":
         return {"content": [{"type": "text", "text": json.dumps(collect_telemetry())}]}
     if name == "screen_info":
@@ -335,46 +398,60 @@ def call_tool(sess: DesktopSession, name: str, args: dict[str, Any]) -> dict[str
     if name == "click":
         btn = BUTTONS.get(str(args.get("button", "left")), "1")
         clicks = int(args.get("clicks", 1))
-        sess._xdotool("mousemove", str(int(args["x"])), str(int(args["y"])), "click", "--repeat", str(clicks), btn)
+        sess._xdotool("mousemove", str(_req_int(args, "x")), str(_req_int(args, "y")), "click", "--repeat", str(clicks), btn)
         return {"content": [{"type": "text", "text": "ok"}]}
     if name == "move":
-        sess._xdotool("mousemove", str(int(args["x"])), str(int(args["y"])))
+        sess._xdotool("mousemove", str(_req_int(args, "x")), str(_req_int(args, "y")))
         return {"content": [{"type": "text", "text": "ok"}]}
     if name == "drag":
         btn = BUTTONS.get(str(args.get("button", "left")), "1")
         sess._xdotool(
-            "mousemove", str(int(args["x1"])), str(int(args["y1"])),
+            "mousemove", str(_req_int(args, "x1")), str(_req_int(args, "y1")),
             "mousedown", btn,
-            "mousemove", "--sync", str(int(args["x2"])), str(int(args["y2"])),
+            "mousemove", "--sync", str(_req_int(args, "x2")), str(_req_int(args, "y2")),
             "mouseup", btn,
         )
         return {"content": [{"type": "text", "text": "ok"}]}
     if name == "scroll":
         btn = SCROLL_MAP.get(str(args.get("direction", "down")), "5")
         amount = int(args.get("amount", 3))
-        sess._xdotool("mousemove", str(int(args["x"])), str(int(args["y"])), "click", "--repeat", str(amount), btn)
+        sess._xdotool("mousemove", str(_req_int(args, "x")), str(_req_int(args, "y")), "click", "--repeat", str(amount), btn)
         return {"content": [{"type": "text", "text": "ok"}]}
     if name == "type_text":
+        if "text" not in args:
+            raise ValueError("missing required field: text")
         sess._xdotool("type", "--clearmodifiers", "--delay", "12", "--", str(args["text"]))
         return {"content": [{"type": "text", "text": "ok"}]}
     if name == "press_key":
+        if "key" not in args:
+            raise ValueError("missing required field: key")
         sess._xdotool("key", "--clearmodifiers", str(args["key"]))
         return {"content": [{"type": "text", "text": "ok"}]}
     if name == "launch":
-        cmd = [str(x) for x in args["command"]]
+        raw_cmd = args.get("command")
+        if not isinstance(raw_cmd, list) or not raw_cmd:
+            raise ValueError("command must be a non-empty array of strings")
+        cmd = [str(x) for x in raw_cmd]
         info = sess.launch(cmd)
         return {"content": [{"type": "text", "text": json.dumps(info)}]}
     if name == "windows":
         return {"content": [{"type": "text", "text": json.dumps(sess.windows())}]}
     if name == "focus_window":
+        if "window_id" not in args:
+            raise ValueError("missing required field: window_id")
         sess._xdotool("windowactivate", "--sync", str(args["window_id"]))
         return {"content": [{"type": "text", "text": "ok"}]}
     raise ValueError(f"Unknown tool: {name}")
 
 
-def handle_rpc(sess: DesktopSession, msg: dict[str, Any]) -> dict[str, Any] | None:
-    method = msg.get("method", "")
+def handle_rpc(sess: DesktopSession, msg: Any) -> dict[str, Any] | None:
+    if not isinstance(msg, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}}
+
+    method = msg.get("method")
     req_id = msg.get("id")
+    if not isinstance(method, str):
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Invalid Request: method must be string"}}
 
     if method == "notifications/initialized":
         return None
@@ -393,9 +470,13 @@ def handle_rpc(sess: DesktopSession, msg: dict[str, Any]) -> dict[str, Any] | No
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
-        params = msg.get("params") or {}
-        tname = str(params.get("name", ""))
-        targs = params.get("arguments") or {}
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: expected object"}}
+        tname = params.get("name")
+        targs = params.get("arguments", {})
+        if not isinstance(tname, str) or not isinstance(targs, dict):
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: name must be string, arguments must be object"}}
         try:
             result = call_tool(sess, tname, targs)
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
@@ -430,7 +511,10 @@ def main() -> int:
             sys.stdout.write(json.dumps(out) + "\n")
             sys.stdout.flush()
             continue
-        resp = handle_rpc(sess, msg)
+        try:
+            resp = handle_rpc(sess, msg)
+        except Exception as exc:
+            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": str(exc)}}
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()

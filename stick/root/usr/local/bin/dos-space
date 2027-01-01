@@ -5,8 +5,9 @@
 
 Manages up to 40 isolated Xvnc + OpenBox workspaces (:100..:139, localhost VNC
 ports 5910..5949) inside per-space systemd user slices (`dos-space-N.slice`).
-Spaces persist for IDLE_TTL_SEC (30 min) after the last client disconnects so
-reconnected agent sessions reclaim their exact screen and open windows.
+All apps launched via the `launch` RPC also execute inside `dos-space-N.slice`
+with an instance-scoped Chromium profile directory that is destroyed when the
+space closes.
 """
 
 from __future__ import annotations
@@ -14,19 +15,23 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 SPACES_DIR = Path(os.environ.get("DOS_SPACES_DIR", "/tmp/dos-spaces"))
 SOCK_PATH = SPACES_DIR / "ctl.sock"
 BY_KEY_DIR = SPACES_DIR / "by-key"
+BY_DISP_DIR = SPACES_DIR / "by-display"
 MAX_SLOTS = int(os.environ.get("DOS_MAX_SPACES", "40"))
 BASE_DISPLAY = 100
 BASE_VNC_PORT = 5910
@@ -49,30 +54,86 @@ def _sanitize_geom(geom: str | None) -> str:
     return geom
 
 
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("RFB peer closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def rfb_complete_handshake(sock: socket.socket) -> tuple[int, int]:
+    """Complete RFC 6143 RFB 3.8 handshake with SecurityType None (1) and shared ClientInit.
+    Returns (framebuffer_width, framebuffer_height)."""
+    version = _recv_exact(sock, 12)
+    if not version.startswith(b"RFB "):
+        raise ValueError(f"Unexpected RFB banner: {version!r}")
+    sock.sendall(b"RFB 003.008\n")
+
+    num_types = _recv_exact(sock, 1)[0]
+    if num_types == 0:
+        raise RuntimeError("RFB server offered 0 security types")
+    sec_types = _recv_exact(sock, num_types)
+    if 1 not in sec_types:
+        raise RuntimeError(f"RFB SecurityType None(1) not offered: {list(sec_types)}")
+    sock.sendall(b"\x01")
+
+    sec_result = struct.unpack("!I", _recv_exact(sock, 4))[0]
+    if sec_result != 0:
+        raise RuntimeError(f"RFB security handshake failed: {sec_result}")
+
+    # ClientInit: shared-flag = 1
+    sock.sendall(b"\x01")
+
+    # ServerInit: 2B width, 2B height, 16B pixel-format, 4B name-length, name
+    header = _recv_exact(sock, 24)
+    width, height = struct.unpack("!HH", header[:4])
+    name_len = struct.unpack("!I", header[20:24])[0]
+    if name_len > 0:
+        _recv_exact(sock, min(name_len, 4096))
+    return width, height
+
+
 class Space:
-    def __init__(self, slot: int, key: str, geom: str) -> None:
+    def __init__(self, slot: int, key: str, geom: str, spaces_dir: Path) -> None:
         self.slot = slot
+        self.instance_id = uuid.uuid4().hex[:12]
         self.display_num = BASE_DISPLAY + slot
         self.display = f":{self.display_num}"
         self.vnc_port = BASE_VNC_PORT + slot
         self.key = key
         self.geom = geom
         self.slice_name = f"dos-space-{slot}.slice"
+        self.state_dir = spaces_dir / f"space-{slot}-{self.instance_id}"
+        self.profile_dir = self.state_dir / "chrome-profile"
         self.created_at = time.time()
         self.idle_since: float | None = None
         self.clients: set[int] = set()
         self.xvnc_proc: subprocess.Popen[bytes] | None = None
         self.wm_proc: subprocess.Popen[bytes] | None = None
+        self.launched_procs: list[subprocess.Popen[bytes]] = []
+        self.keepalive_stop = threading.Event()
         self.keepalive_sock: socket.socket | None = None
+
+    def is_alive(self, dry_run: bool) -> bool:
+        if dry_run:
+            return True
+        if self.xvnc_proc is None or self.xvnc_proc.poll() is not None:
+            return False
+        return Path(f"/tmp/.X11-unix/X{self.display_num}").exists()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "slot": self.slot,
+            "instance_id": self.instance_id,
             "display": self.display,
             "vnc_port": self.vnc_port,
             "key": self.key,
             "geometry": self.geom,
             "slice": self.slice_name,
+            "profile_dir": str(self.profile_dir),
             "clients": len(self.clients),
             "created_at": int(self.created_at),
             "idle_since": int(self.idle_since) if self.idle_since else None,
@@ -97,7 +158,7 @@ class SpaceDaemon:
                 stderr=subprocess.DEVNULL,
                 timeout=2,
             )
-            return r.returncode in (0, 1)  # running or degraded
+            return r.returncode in (0, 1)
         except OSError:
             return False
 
@@ -109,6 +170,7 @@ class SpaceDaemon:
         SPACES_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(SPACES_DIR, 0o700)
         BY_KEY_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        BY_DISP_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def _slot_free(self, slot: int) -> bool:
         if slot in self.spaces:
@@ -125,79 +187,111 @@ class SpaceDaemon:
                 return slot
         raise RuntimeError(f"All {MAX_SLOTS} DOS screen slots are in use")
 
-    def _write_key_file(self, key: str, display: str) -> None:
-        if not key:
-            return
-        tmp = BY_KEY_DIR / f".{key}.tmp"
-        dst = BY_KEY_DIR / key
-        tmp.write_text(f"{display}\n", encoding="utf-8")
-        os.replace(tmp, dst)
+    def _write_metadata_files(self, sp: Space) -> None:
+        sp.profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Map display -> instance profile_dir for shell-invoked dos-chromium
+        dp_tmp = BY_DISP_DIR / f".{sp.display_num}.tmp"
+        dp_dst = BY_DISP_DIR / f"{sp.display_num}.profile"
+        dp_tmp.write_text(f"{sp.profile_dir}\n", encoding="utf-8")
+        os.replace(dp_tmp, dp_dst)
+        if sp.key:
+            tmp = BY_KEY_DIR / f".{sp.key}.tmp"
+            dst = BY_KEY_DIR / sp.key
+            tmp.write_text(f"{sp.display}\n", encoding="utf-8")
+            os.replace(tmp, dst)
 
-    def _remove_key_file(self, key: str) -> None:
-        if not key:
-            return
+    def _remove_metadata_files(self, sp: Space) -> None:
+        if sp.key:
+            try:
+                (BY_KEY_DIR / sp.key).unlink(missing_ok=True)
+            except OSError:
+                pass
         try:
-            (BY_KEY_DIR / key).unlink(missing_ok=True)
+            (BY_DISP_DIR / f"{sp.display_num}.profile").unlink(missing_ok=True)
         except OSError:
             pass
+        shutil.rmtree(sp.state_dir, ignore_errors=True)
 
-    def _start_keepalive_viewer(self, sp: Space) -> None:
-        """Open a silent RFB handshake on localhost so Xvnc does not throttle to 1fps."""
-        try:
-            s = socket.create_connection(("127.0.0.1", sp.vnc_port), timeout=2.0)
-            banner = s.recv(12)
-            if banner.startswith(b"RFB "):
-                s.sendall(b"RFB 003.008\n")
-                sp.keepalive_sock = s
-            else:
-                s.close()
-        except OSError:
-            pass
-
-    def _launch_space(self, sp: Space) -> None:
-        if self.dry_run:
-            return
-        log_dir = SPACES_DIR / f"space-{sp.slot}"
-        log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-        xvnc_cmd = [
-            "Xvnc",
-            sp.display,
-            "-rfbport",
-            str(sp.vnc_port),
-            "-localhost",
-            "yes",
-            "-SecurityTypes",
-            "None",
-            "-AlwaysShared",
-            "-geometry",
-            sp.geom,
-            "-depth",
-            "24",
-        ]
+    def _wrap_in_slice(self, slice_name: str, cmd: list[str]) -> list[str]:
         if self._has_systemd_user:
-            xvnc_cmd = [
+            return [
                 "systemd-run",
                 "--user",
                 "--scope",
                 "--quiet",
-                f"--slice={sp.slice_name}",
+                f"--slice={slice_name}",
                 "--",
-                *xvnc_cmd,
+                *cmd,
             ]
+        return cmd
 
-        xvnc_log = open(log_dir / "xvnc.log", "wb")
-        sp.xvnc_proc = subprocess.Popen(
-            xvnc_cmd, stdout=xvnc_log, stderr=subprocess.STDOUT, start_new_session=True
+    def _start_keepalive_viewer(self, sp: Space) -> None:
+        """Complete RFC 6143 RFB 3.8 handshake and send periodic incremental updates
+        so Xvnc keeps rendering at full framerate without a human viewer."""
+        def _pump() -> None:
+            try:
+                s = socket.create_connection(("127.0.0.1", sp.vnc_port), timeout=3.0)
+                sp.keepalive_sock = s
+                w, h = rfb_complete_handshake(s)
+                s.settimeout(1.0)
+                req = struct.pack("!BBHHHH", 3, 1, 0, 0, min(w, 16), min(h, 16))
+                while not sp.keepalive_stop.is_set():
+                    try:
+                        s.sendall(req)
+                        try:
+                            s.recv(4096)
+                        except socket.timeout:
+                            pass
+                    except OSError:
+                        break
+                    sp.keepalive_stop.wait(2.0)
+            except Exception:
+                pass
+            finally:
+                if sp.keepalive_sock is not None:
+                    try:
+                        sp.keepalive_sock.close()
+                    except OSError:
+                        pass
+                    sp.keepalive_sock = None
+
+        threading.Thread(target=_pump, daemon=True).start()
+
+    def _launch_space(self, sp: Space) -> None:
+        sp.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sp.profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.dry_run:
+            return
+
+        xvnc_cmd = self._wrap_in_slice(
+            sp.slice_name,
+            [
+                "Xvnc",
+                sp.display,
+                "-rfbport",
+                str(sp.vnc_port),
+                "-localhost",
+                "yes",
+                "-SecurityTypes",
+                "None",
+                "-AlwaysShared",
+                "-geometry",
+                sp.geom,
+                "-depth",
+                "24",
+            ],
         )
-        xvnc_log.close()
+        with open(sp.state_dir / "xvnc.log", "wb") as xvnc_log:
+            sp.xvnc_proc = subprocess.Popen(
+                xvnc_cmd, stdout=xvnc_log, stderr=subprocess.STDOUT, start_new_session=True
+            )
 
         sock = Path(f"/tmp/.X11-unix/X{sp.display_num}")
         for _ in range(50):
             if sock.exists():
                 break
             if sp.xvnc_proc.poll() is not None:
-                raise RuntimeError(f"Xvnc exited early on {sp.display} (see {log_dir}/xvnc.log)")
+                raise RuntimeError(f"Xvnc exited early on {sp.display} (see {sp.state_dir}/xvnc.log)")
             time.sleep(0.1)
         if not sock.exists():
             self._stop_space_procs(sp)
@@ -205,32 +299,22 @@ class SpaceDaemon:
 
         env = os.environ.copy()
         env["DISPLAY"] = sp.display
-        wm_cmd = ["openbox"]
-        if self._has_systemd_user:
-            wm_cmd = [
-                "systemd-run",
-                "--user",
-                "--scope",
-                "--quiet",
-                f"--slice={sp.slice_name}",
-                "--",
-                *wm_cmd,
-            ]
-        wm_log = open(log_dir / "openbox.log", "wb")
-        sp.wm_proc = subprocess.Popen(
-            wm_cmd, env=env, stdout=wm_log, stderr=subprocess.STDOUT, start_new_session=True
-        )
-        wm_log.close()
+        wm_cmd = self._wrap_in_slice(sp.slice_name, ["openbox"])
+        with open(sp.state_dir / "openbox.log", "wb") as wm_log:
+            sp.wm_proc = subprocess.Popen(
+                wm_cmd, env=env, stdout=wm_log, stderr=subprocess.STDOUT, start_new_session=True
+            )
         self._start_keepalive_viewer(sp)
 
     def _stop_space_procs(self, sp: Space) -> None:
+        sp.keepalive_stop.set()
         if sp.keepalive_sock is not None:
             try:
                 sp.keepalive_sock.close()
             except OSError:
                 pass
             sp.keepalive_sock = None
-        for proc in (sp.wm_proc, sp.xvnc_proc):
+        for proc in (*sp.launched_procs, sp.wm_proc, sp.xvnc_proc):
             if proc is not None and proc.poll() is None:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
@@ -252,11 +336,15 @@ class SpaceDaemon:
             return False
         if sp.key and self.by_key.get(sp.key) == slot:
             self.by_key.pop(sp.key, None)
-        self._remove_key_file(sp.key)
         self._stop_space_procs(sp)
+        self._remove_metadata_files(sp)
         return True
 
-    def _evict_idle_locked(self) -> None:
+    def _evict_dead_and_idle_locked(self) -> None:
+        for slot in list(self.spaces.keys()):
+            if not self.spaces[slot].is_alive(self.dry_run):
+                self._destroy_slot_locked(slot)
+
         now = time.time()
         idle_slots = [
             (sp.idle_since, slot)
@@ -264,12 +352,10 @@ class SpaceDaemon:
             if sp.idle_since is not None and not sp.clients
         ]
         idle_slots.sort()
-        # Expire spaces past TTL
         for ts, slot in list(idle_slots):
             if now - ts >= IDLE_TTL_SEC:
                 self._destroy_slot_locked(slot)
                 idle_slots.remove((ts, slot))
-        # Cap total idle spaces waiting for reconnect
         while len(idle_slots) > MAX_IDLE_SPACES:
             _, oldest_slot = idle_slots.pop(0)
             self._destroy_slot_locked(oldest_slot)
@@ -278,26 +364,76 @@ class SpaceDaemon:
         skey = _sanitize_key(key)
         sgeom = _sanitize_geom(geom)
         with self.lock:
-            self._evict_idle_locked()
+            self._evict_dead_and_idle_locked()
             if skey and skey in self.by_key:
                 sp = self.spaces[self.by_key[skey]]
                 if client_id is not None:
                     sp.clients.add(client_id)
-                sp.idle_since = None
+                    sp.idle_since = None
+                elif not sp.clients and sp.idle_since is None:
+                    sp.idle_since = time.time()
                 return sp.to_dict()
 
             slot = self._allocate_slot()
-            sp = Space(slot=slot, key=skey, geom=sgeom)
+            sp = Space(slot=slot, key=skey, geom=sgeom, spaces_dir=SPACES_DIR)
             self._launch_space(sp)
             if client_id is not None:
                 sp.clients.add(client_id)
             else:
                 sp.idle_since = time.time()
             self.spaces[slot] = sp
+            self._write_metadata_files(sp)
             if skey:
                 self.by_key[skey] = slot
-                self._write_key_file(skey, sp.display)
             return sp.to_dict()
+
+    def check_instance(self, instance_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            self._evict_dead_and_idle_locked()
+            for sp in self.spaces.values():
+                if sp.instance_id == instance_id:
+                    return sp.to_dict()
+            return None
+
+    def launch_in_space(self, instance_id: str, command: list[str]) -> dict[str, Any]:
+        if not command or not all(isinstance(x, str) and x for x in command):
+            raise ValueError("command must be a non-empty list of non-empty strings")
+        with self.lock:
+            self._evict_dead_and_idle_locked()
+            sp = next((s for s in self.spaces.values() if s.instance_id == instance_id), None)
+            if sp is None:
+                raise RuntimeError(f"space instance {instance_id} is no longer active")
+            env = os.environ.copy()
+            env["DISPLAY"] = sp.display
+            env["DOS_SPACE_ID"] = sp.instance_id
+            env["DOS_CHROME_PROFILE_DIR"] = str(sp.profile_dir)
+            wrapped = self._wrap_in_slice(sp.slice_name, command)
+            if self.dry_run:
+                return {
+                    "pid": 0,
+                    "display": sp.display,
+                    "slice": sp.slice_name,
+                    "instance_id": sp.instance_id,
+                    "profile_dir": str(sp.profile_dir),
+                    "command": wrapped,
+                }
+            proc = subprocess.Popen(
+                wrapped,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            sp.launched_procs.append(proc)
+            return {
+                "pid": proc.pid,
+                "display": sp.display,
+                "slice": sp.slice_name,
+                "instance_id": sp.instance_id,
+                "profile_dir": str(sp.profile_dir),
+                "command": command,
+            }
 
     def detach_client(self, client_id: int) -> None:
         with self.lock:
@@ -307,7 +443,7 @@ class SpaceDaemon:
                     sp.clients.discard(client_id)
                     if not sp.clients:
                         sp.idle_since = now
-            self._evict_idle_locked()
+            self._evict_dead_and_idle_locked()
 
     def release(self, target: str) -> list[int]:
         removed: list[int] = []
@@ -324,14 +460,20 @@ class SpaceDaemon:
                 slot = self.by_key[target]
                 if self._destroy_slot_locked(slot):
                     removed.append(slot)
+            else:
+                for slot, sp in list(self.spaces.items()):
+                    if sp.instance_id == target and self._destroy_slot_locked(slot):
+                        removed.append(slot)
         return removed
 
     def list_spaces(self) -> list[dict[str, Any]]:
         with self.lock:
-            self._evict_idle_locked()
+            self._evict_dead_and_idle_locked()
             return [self.spaces[s].to_dict() for s in sorted(self.spaces)]
 
     def handle_request(self, req: dict[str, Any], client_id: int | None) -> dict[str, Any]:
+        if not isinstance(req, dict):
+            return {"ok": False, "error": "request must be a JSON object"}
         op = req.get("op", "")
         try:
             if op == "ping":
@@ -343,6 +485,15 @@ class SpaceDaemon:
                     geom=str(req.get("geometry", "")),
                 )
                 return {"ok": True, "space": info}
+            if op == "check":
+                info = self.check_instance(str(req.get("instance_id", "")))
+                return {"ok": info is not None, "space": info}
+            if op == "launch":
+                cmd = req.get("command")
+                if not isinstance(cmd, list):
+                    return {"ok": False, "error": "command must be a list"}
+                res = self.launch_in_space(str(req.get("instance_id", "")), cmd)
+                return {"ok": True, "launch": res}
             if op == "list":
                 return {"ok": True, "spaces": self.list_spaces()}
             if op == "release":
@@ -378,7 +529,7 @@ class SpaceDaemon:
     def _gc_loop(self) -> None:
         while not self.stop_event.wait(30):
             with self.lock:
-                self._evict_idle_locked()
+                self._evict_dead_and_idle_locked()
 
     def serve_forever(self) -> None:
         self._ensure_dirs()
@@ -395,8 +546,9 @@ class SpaceDaemon:
         def _on_signal(_sig: int, _frame: Any) -> None:
             self.stop_event.set()
 
-        signal.signal(signal.SIGTERM, _on_signal)
-        signal.signal(signal.SIGINT, _on_signal)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, _on_signal)
+            signal.signal(signal.SIGINT, _on_signal)
 
         next_cid = 1
         try:
@@ -437,7 +589,7 @@ def main(argv: list[str]) -> int:
             "  dos-space daemon                   Run the background space daemon\n"
             "  dos-space list                     List active agent screens\n"
             "  dos-space acquire [key] [WxH]      Allocate or reuse a screen\n"
-            "  dos-space release <slot|key|all>   Stop and remove screen(s)\n"
+            "  dos-space release <slot|key|id|all> Stop and remove screen(s)\n"
             "  dos-space ping                     Check daemon health"
         )
         return 0
@@ -457,8 +609,9 @@ def main(argv: list[str]) -> int:
             return 1
         for sp in res.get("spaces", []):
             print(
-                f"slot={sp['slot']}\tDISPLAY={sp['display']}\tVNC=127.0.0.1:{sp['vnc_port']}\t"
-                f"GEOM={sp['geometry']}\tCLIENTS={sp['clients']}\tKEY={sp['key'] or '-'}"
+                f"slot={sp['slot']}\tID={sp['instance_id']}\tDISPLAY={sp['display']}\t"
+                f"VNC=127.0.0.1:{sp['vnc_port']}\tGEOM={sp['geometry']}\t"
+                f"SLICE={sp['slice']}\tCLIENTS={sp['clients']}\tKEY={sp['key'] or '-'}"
             )
         return 0
     if cmd == "acquire":
@@ -472,7 +625,7 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "release":
         if len(argv) < 3:
-            print("Usage: dos-space release <slot|key|all>", file=sys.stderr)
+            print("Usage: dos-space release <slot|key|id|all>", file=sys.stderr)
             return 2
         res = rpc({"op": "release", "target": argv[2]})
         print(json.dumps(res))

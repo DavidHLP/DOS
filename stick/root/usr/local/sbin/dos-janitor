@@ -14,10 +14,14 @@ if command -v paccache >/dev/null 2>&1; then
   paccache -rk2 >/dev/null 2>&1 || true
 fi
 
-# 3. Clean stale Chrome profile dirs in /tmp older than 24h
-find /tmp -maxdepth 1 -type d -name 'dos-chrome-*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+# 3. Clean orphaned ephemeral Chrome profile dirs only when no Chromium SingletonLock is active
+for d in /tmp/dos-chrome-ephemeral.*; do
+  [ -d "$d" ] || continue
+  [ -e "$d/SingletonLock" ] && continue
+  find "$d" -maxdepth 0 -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+done
 
-# 4. If /home free space drops below 20 GiB, clear regenerable mise/uv/pip/pnpm download caches
+# 4. If /home free space drops below 20 GiB, clear regenerable download caches
 HOME_AVAIL_KB=$(df -Pk /home 2>/dev/null | awk 'NR==2{print $4}')
 if [ -n "${HOME_AVAIL_KB:-}" ] && [ "$HOME_AVAIL_KB" -lt 20971520 ]; then
   log "/home free space low (${HOME_AVAIL_KB} KB); trimming regenerable user caches"

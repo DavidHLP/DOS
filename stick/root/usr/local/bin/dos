@@ -65,14 +65,19 @@ cmd_worktree() {
     git worktree add -b "$branch" "$target"
   fi
 
-  # Instant Btrfs CoW hydration of heavy dependency trees when on same filesystem
-  for dep in node_modules .venv; do
-    if [ -d "$root/$dep" ] && [ ! -e "$target/$dep" ]; then
-      if cp -a --reflink=always "$root/$dep" "$target/$dep" 2>/dev/null; then
-        echo "dos worktree: CoW reflink-cloned $dep -> $target/$dep"
-      fi
+  # Atomic Btrfs CoW hydration of node_modules (never leave partial copy; skip .venv due to hardcoded paths)
+  if [ -d "$root/node_modules" ] && [ ! -e "$target/node_modules" ]; then
+    local staging="${target}/.dos-node_modules.tmp.$$"
+    if cp -a --reflink=always "$root/node_modules" "$staging" 2>/dev/null; then
+      mv "$staging" "$target/node_modules"
+      echo "dos worktree: CoW reflink-cloned node_modules -> $target/node_modules"
+    else
+      rm -rf "$staging"
     fi
-  done
+  fi
+  if [ -f "$target/pyproject.toml" ] && [ -d "$root/.venv" ] && command -v uv >/dev/null 2>&1; then
+    echo "dos worktree: hint: run 'uv sync' in $target (Python .venv is not blindly copied due to hardcoded paths)"
+  fi
   echo "$target"
 }
 

@@ -1,18 +1,28 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
-# Safe background updater for DOS agent CLIs (never interrupts active turns).
+# Safe background updater for DOS agent CLIs (never interrupts active agent turns).
 set -euo pipefail
 
 log() { logger -t dos-update-agents "$*"; echo "[dos-update-agents] $*"; }
 
+# Update global npm-managed agent CLIs if installed in user/writable prefix
+if command -v npm >/dev/null 2>&1; then
+  for pkg in @anthropic-ai/claude-code @openai/codex; do
+    if npm list -g --depth=0 "$pkg" >/dev/null 2>&1; then
+      log "Updating $pkg..."
+      npm install -g "${pkg}@latest" >/dev/null 2>&1 || log "WARN: failed updating $pkg"
+    fi
+  done
+fi
+
 if command -v mise >/dev/null 2>&1; then
-  log "Refreshing mise registry..."
-  mise cache prune 2>/dev/null || true
+  log "Refreshing mise cache..."
+  mise cache prune >/dev/null 2>&1 || true
 fi
 
 if command -v t3 >/dev/null 2>&1; then
   t3 service status >/dev/null 2>&1 || true
 fi
 
-log "Agent update check completed."
+log "Agent update cycle completed."

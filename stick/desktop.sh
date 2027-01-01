@@ -23,19 +23,27 @@ if command -v claude >/dev/null 2>&1; then
   claude mcp add --scope user desktop -- /usr/bin/python3 /usr/local/lib/dos/desktop_mcp.py
 fi
 
-# 3. Register desktop MCP in Codex (~/.codex/config.toml)
+# 3. Register desktop MCP + BASH_ENV in Codex (~/.codex/config.toml)
 mkdir -p ~/.codex
 python3 - <<'PY'
 from pathlib import Path
 cfg = Path.home() / ".codex" / "config.toml"
 text = cfg.read_text(encoding="utf-8") if cfg.exists() else ""
-block = (
-    '\n[mcp_servers.desktop]\n'
-    'command = "/usr/bin/python3"\n'
-    'args = ["/usr/local/lib/dos/desktop_mcp.py"]\n'
-)
+additions = []
 if "[mcp_servers.desktop]" not in text:
-    cfg.write_text(text.rstrip() + "\n" + block, encoding="utf-8")
+    additions.append(
+        '[mcp_servers.desktop]\n'
+        'command = "/usr/bin/python3"\n'
+        'args = ["/usr/local/lib/dos/desktop_mcp.py"]\n'
+        'env = { DOS_AGENT = "codex" }\n'
+    )
+if "[shell_environment_policy]" not in text:
+    additions.append(
+        '[shell_environment_policy]\n'
+        'set = { BASH_ENV = "/usr/local/lib/dos/agent-shell.sh", DOS_AGENT = "codex" }\n'
+    )
+if additions:
+    cfg.write_text((text.rstrip() + "\n\n" + "\n".join(additions)).lstrip(), encoding="utf-8")
 PY
 
 echo "DOS desktop MCP and dos-spaced are active."

@@ -7,16 +7,20 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "=== [1/6] Shell & Python syntax checks ==="
-bash -n \
-  bin/agent-display bin/dos-doctor bin/dos-apply \
-  stick/build.sh stick/install-baremetal.sh stick/flash.sh stick/find.sh stick/wait.sh stick/secret.sh stick/desktop.sh stick/github.sh \
-  stick/root/usr/local/bin/dos stick/root/usr/local/bin/dos-chromium stick/root/usr/local/bin/dos-update-agents \
-  stick/root/usr/local/lib/dos/agent-shell.sh stick/root/usr/local/lib/dos/release \
-  stick/root/usr/local/sbin/dos-firstboot stick/root/usr/local/sbin/dos-kernel-check stick/root/usr/local/sbin/net-watchdog stick/root/usr/local/sbin/dos-janitor \
-  stick/root/etc/profile.d/90-dos-agent.sh \
-  profiles/role-dev/nvidia-d3cold/zz-disable-nvidia.conf \
+echo "=== [1/6] Per-file Shell & Python syntax checks ==="
+SHELL_FILES=(
+  bin/agent-display bin/dos-doctor bin/dos-apply
+  stick/build.sh stick/install-baremetal.sh stick/flash.sh stick/find.sh stick/wait.sh stick/secret.sh stick/desktop.sh stick/github.sh
+  stick/root/usr/local/bin/dos stick/root/usr/local/bin/dos-chromium stick/root/usr/local/bin/dos-update-agents
+  stick/root/usr/local/lib/dos/agent-shell.sh stick/root/usr/local/lib/dos/release
+  stick/root/usr/local/sbin/dos-firstboot stick/root/usr/local/sbin/dos-kernel-check stick/root/usr/local/sbin/net-watchdog stick/root/usr/local/sbin/dos-janitor
+  stick/root/etc/profile.d/90-dos-agent.sh
+  profiles/role-dev/nvidia-d3cold/zz-disable-nvidia.conf
   tests/check-no-secrets.sh tests/run-tests.sh tests/vm-install.sh
+)
+for sf in "${SHELL_FILES[@]}"; do
+  bash -n "$sf"
+done
 
 python3 -B -c '
 import ast, sys
@@ -27,12 +31,12 @@ for p in sys.argv[1:]:
   stick/root/usr/local/bin/dos-space \
   stick/root/usr/local/lib/dos/desktop_mcp.py \
   stick/root/usr/local/lib/dos/clock.py
-echo "OK: syntax checks passed."
+echo "OK: all ${#SHELL_FILES[@]} shell scripts + 4 Python modules passed syntax checks."
 
 echo "=== [2/6] Secret & PII leak guard ==="
 ./tests/check-no-secrets.sh
 
-echo "=== [3/6] Python unittest suite (dos-space, desktop_mcp, agent-shell, overlay) ==="
+echo "=== [3/6] Python unittest suite ==="
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 echo "=== [4/6] dos-apply & stick/build.sh dry-run matrix ==="
@@ -40,6 +44,8 @@ echo "=== [4/6] dos-apply & stick/build.sh dry-run matrix ==="
 ./bin/dos-apply --role service --skip-system --dry-run >/dev/null
 ./bin/dos-apply --role dev --dedicated --disable-nvidia --install-ssh-route --clear-mise-cache --dry-run >/dev/null
 ./bin/dos-apply --role vps --dry-run >/dev/null
+REMOTE_DRY=$(./bin/dos-apply --host dummy-host --role dev --install-ssh-route --dry-run)
+printf "%s\n" "$REMOTE_DRY" | grep -q -- "--install-ssh-route"
 DRY_RUN=1 ./stick/build.sh >/dev/null
 echo "OK: all dry-run matrices passed."
 

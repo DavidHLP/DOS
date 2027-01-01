@@ -4,6 +4,7 @@ export MANPAGER=cat
 export GIT_PAGER=cat
 export SYSTEMD_PAGER=cat
 export GIT_TERMINAL_PROMPT=0
+export BASH_ENV=/usr/local/lib/dos/agent-shell.sh
 export NPM_CONFIG_UPDATE_NOTIFIER=false
 export NPM_CONFIG_FUND=false
 export NPM_CONFIG_AUDIT=false

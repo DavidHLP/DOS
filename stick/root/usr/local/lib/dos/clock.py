@@ -16,8 +16,16 @@ HOST = "pkgs.tailscale.com"
 DRIFT_THRESHOLD_SEC = 120
 
 
+def _build_fallback_ssl_context() -> ssl.SSLContext:
+    """Create a fallback context when local clock is too skewed for cert date checks."""
+    ctx = ssl.create_default_context()
+    # Must disable check_hostname BEFORE setting CERT_NONE (Python raises ValueError otherwise)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
 def fetch_remote_epoch(host: str = HOST) -> int:
-    # Accept expired certs when clock is years behind, while still verifying chain/hostname.
     ctx = ssl.create_default_context()
     try:
         conn = http.client.HTTPSConnection(host, 443, timeout=10, context=ctx)
@@ -26,11 +34,7 @@ def fetch_remote_epoch(host: str = HOST) -> int:
         date_hdr = resp.getheader("Date")
         conn.close()
     except ssl.SSLCertVerificationError:
-        ctx_no_time = ssl.create_default_context()
-        ctx_no_time.verify_flags |= getattr(ssl, "VERIFY_X509_TRUSTED_FIRST", 0)
-        ctx_no_time.check_hostname = True
-        ctx_no_time.verify_mode = ssl.CERT_NONE
-        conn = http.client.HTTPSConnection(host, 443, timeout=10, context=ctx_no_time)
+        conn = http.client.HTTPSConnection(host, 443, timeout=10, context=_build_fallback_ssl_context())
         conn.request("HEAD", "/")
         resp = conn.getresponse()
         date_hdr = resp.getheader("Date")

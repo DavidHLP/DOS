@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 # Idempotent stamped first-boot orchestrator for bare-metal DOS nodes.
+# Fails loudly on required steps; preserves retry credentials on failure.
 set -euo pipefail
 
 STATE="/var/lib/dos"
@@ -11,58 +12,93 @@ mkdir -p "$STATE"
 DOS_USER="${DOS_USER:-david}"
 DOS_ROLE="${DOS_ROLE:-dev}"
 
-step() {
+step_required() {
   local name="$1"; shift
   local stamp="$STATE/step-${name}.done"
   if [ -f "$stamp" ]; then
     echo "[dos-firstboot] skip completed step: $name"
     return 0
   fi
-  echo "[dos-firstboot] running step: $name"
+  echo "[dos-firstboot] running required step: $name"
   "$@"
   date -u +"%Y-%m-%dT%H:%M:%SZ" > "$stamp"
 }
 
+step_optional() {
+  local name="$1"; shift
+  local stamp="$STATE/step-${name}.done"
+  if [ -f "$stamp" ]; then
+    echo "[dos-firstboot] skip completed optional step: $name"
+    return 0
+  fi
+  echo "[dos-firstboot] running optional step: $name"
+  if "$@"; then
+    date -u +"%Y-%m-%dT%H:%M:%SZ" > "$stamp"
+  else
+    echo "[dos-firstboot] WARN: optional step '$name' failed; will retry on next run" >&2
+  fi
+}
+
 step_clock() {
-  /usr/local/lib/dos/clock.py || true
+  /usr/local/lib/dos/clock.py
 }
 
 step_disable_human_bloat() {
-  # Dedicated agent box: mask useless human desktop services
   for svc in cups.service cups.socket bluetooth.service ModemManager.service colord.service packagekit.service; do
     systemctl disable --now "$svc" 2>/dev/null || true
     systemctl mask "$svc" 2>/dev/null || true
   done
-  systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target 2>/dev/null || true
+  systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
 }
 
 step_enable_core_services() {
   systemctl daemon-reload
-  systemctl enable --now dos-firewall.service || true
-  systemctl enable --now dos-kernel-check.service || true
-  systemctl enable --now net-watchdog.timer || true
-  systemctl enable --now dos-janitor.timer || true
-  systemctl enable --now hw-watchdog-load.service || true
-  systemctl enable --now sshd.service || true
-  systemctl enable --now tailscaled.service || true
-  loginctl enable-linger "$DOS_USER" || true
+  systemctl enable --now dos-firewall.service
+  systemctl enable --now dos-kernel-check.service
+  systemctl enable --now net-watchdog.timer
+  systemctl enable --now dos-janitor.timer
+  systemctl enable --now hw-watchdog-load.service
+  systemctl enable --now sshd.service
+  systemctl enable --now tailscaled.service
+  loginctl enable-linger "$DOS_USER"
+}
+
+step_install_agents() {
+  # Install Claude Code, Codex, and Playwright CLI globally via npm (best-effort optional if registry blocked)
+  npm install -g @anthropic-ai/claude-code @openai/codex @playwright/cli
 }
 
 step_tailscale() {
-  if [ -r /etc/dos/secrets/tailscale.authkey ]; then
-    local authkey
-    authkey=$(tr -d '\r\n' < /etc/dos/secrets/tailscale.authkey)
-    tailscale up --authkey="$authkey" --ssh=false --operator="$DOS_USER" || true
-    rm -f /etc/dos/secrets/tailscale.authkey
+  if [ ! -r /etc/dos/secrets/tailscale.authkey ]; then
+    return 0
   fi
+  local authkey
+  authkey=$(tr -d '\r\n' < /etc/dos/secrets/tailscale.authkey)
+  # Only delete the authkey AFTER tailscale up succeeds!
+  tailscale up --authkey="$authkey" --ssh=false --operator="$DOS_USER"
+  rm -f /etc/dos/secrets/tailscale.authkey
 }
 
 step_user_stack() {
   local uid
   uid=$(id -u "$DOS_USER")
-  XDG_RUNTIME_DIR="/run/user/$uid" runuser -u "$DOS_USER" -- systemctl --user daemon-reload || true
-  XDG_RUNTIME_DIR="/run/user/$uid" runuser -u "$DOS_USER" -- systemctl --user enable --now dos-spaced.service || true
-  XDG_RUNTIME_DIR="/run/user/$uid" runuser -u "$DOS_USER" -- systemctl --user enable --now dos-update-agents.timer || true
+  # Wait for user@UID manager created by loginctl enable-linger
+  for _ in $(seq 1 15); do
+    [ -S "/run/user/$uid/bus" ] && break
+    sleep 1
+  done
+  [ -S "/run/user/$uid/bus" ] || { echo "User systemd bus not ready for uid $uid" >&2; return 1; }
+  XDG_RUNTIME_DIR="/run/user/$uid" runuser -u "$DOS_USER" -- systemctl --user daemon-reload
+  XDG_RUNTIME_DIR="/run/user/$uid" runuser -u "$DOS_USER" -- systemctl --user enable --now dos-spaced.service
+  XDG_RUNTIME_DIR="/run/user/$uid" runuser -u "$DOS_USER" -- systemctl --user enable --now dos-update-agents.timer
+  sleep 1
+  XDG_RUNTIME_DIR="/run/user/$uid" runuser -u "$DOS_USER" -- /usr/local/bin/dos-space ping >/dev/null
+}
+
+step_initial_snapshot() {
+  if command -v snapper >/dev/null 2>&1 && [ -f /etc/snapper/configs/root ]; then
+    snapper -c root create -d "DOS initial install" --cleanup-algorithm number || true
+  fi
 }
 
 step_history_stamp() {
@@ -78,12 +114,14 @@ step_history_stamp() {
     "$now" "$ver" "$stage" "$commit" "$DOS_ROLE" >> "$STATE/history.jsonl"
 }
 
-step clock step_clock
-step disable_human_bloat step_disable_human_bloat
-step enable_core_services step_enable_core_services
-step tailscale step_tailscale
-step user_stack step_user_stack
-step history_stamp step_history_stamp
+step_optional clock step_clock
+step_required disable_human_bloat step_disable_human_bloat
+step_required enable_core_services step_enable_core_services
+step_optional install_agents step_install_agents
+step_optional tailscale step_tailscale
+step_required user_stack step_user_stack
+step_optional initial_snapshot step_initial_snapshot
+step_required history_stamp step_history_stamp
 
 touch "$STATE/done"
 echo "[dos-firstboot] DOS node provisioning complete."
