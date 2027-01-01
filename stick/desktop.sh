@@ -18,6 +18,9 @@ elif [ -r "$DOS_HOME/${HOST}.target" ] && [ "$(ssh -G "$HOST" 2>/dev/null | awk 
 fi
 
 ssh -o ConnectTimeout=8 -o BatchMode=yes "$TARGET" 'bash -euo pipefail' <<'REMOTE'
+export NPM_CONFIG_PREFIX="$HOME/.local/share/npm-global"
+export PATH="$HOME/.local/bin:$NPM_CONFIG_PREFIX/bin:$HOME/.local/share/mise/shims:$PATH"
+
 # 1. Start and verify dos-spaced
 systemctl --user daemon-reload
 systemctl --user enable --now dos-spaced.service
@@ -30,27 +33,36 @@ if command -v claude >/dev/null 2>&1; then
   claude mcp add --scope user desktop -- /usr/bin/python3 /usr/local/lib/dos/desktop_mcp.py
 fi
 
-# 3. Register desktop MCP + BASH_ENV in Codex (~/.codex/config.toml)
+# 3. Register desktop MCP + BASH_ENV in Codex (~/.codex/config.toml), merging into existing sections
 mkdir -p ~/.codex
 python3 - <<'PY'
+import re
 from pathlib import Path
+
 cfg = Path.home() / ".codex" / "config.toml"
 text = cfg.read_text(encoding="utf-8") if cfg.exists() else ""
-additions = []
-if "[mcp_servers.desktop]" not in text:
-    additions.append(
-        '[mcp_servers.desktop]\n'
-        'command = "/usr/bin/python3"\n'
-        'args = ["/usr/local/lib/dos/desktop_mcp.py"]\n'
-        'env = { DOS_AGENT = "codex" }\n'
-    )
-if "[shell_environment_policy]" not in text:
-    additions.append(
-        '[shell_environment_policy]\n'
-        'set = { BASH_ENV = "/usr/local/lib/dos/agent-shell.sh", DOS_AGENT = "codex" }\n'
-    )
-if additions:
-    cfg.write_text((text.rstrip() + "\n\n" + "\n".join(additions)).lstrip(), encoding="utf-8")
+
+def ensure_section_kv(doc: str, header: str, entries: list[tuple[str, str]]) -> str:
+    pat = re.compile(rf"(?ms)^\[{re.escape(header)}\]\s*\n(.*?)(?=^\[|\Z)")
+    m = pat.search(doc)
+    if not m:
+        block = f"[{header}]\n" + "\n".join(f"{k} = {v}" for k, v in entries) + "\n"
+        return (doc.rstrip() + "\n\n" + block).lstrip()
+    body = m.group(1)
+    for k, v in entries:
+        if not re.search(rf"(?m)^\s*{re.escape(k)}\s*=", body):
+            body = body.rstrip("\n") + f"\n{k} = {v}\n"
+    return doc[:m.start(1)] + body + doc[m.end(1):]
+
+text = ensure_section_kv(text, "mcp_servers.desktop", [
+    ("command", '"/usr/bin/python3"'),
+    ("args", '["/usr/local/lib/dos/desktop_mcp.py"]'),
+    ("env", '{ DOS_AGENT = "codex" }'),
+])
+text = ensure_section_kv(text, "shell_environment_policy", [
+    ("set", '{ BASH_ENV = "/usr/local/lib/dos/agent-shell.sh", DOS_AGENT = "codex" }'),
+])
+cfg.write_text(text.rstrip() + "\n", encoding="utf-8")
 PY
 
 echo "DOS desktop MCP and dos-spaced are active."

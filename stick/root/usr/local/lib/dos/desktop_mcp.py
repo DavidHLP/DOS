@@ -379,10 +379,23 @@ def collect_telemetry() -> dict[str, Any]:
     }
 
 
-def _req_int(args: dict[str, Any], field: str) -> int:
-    if field not in args or isinstance(args[field], bool):
-        raise ValueError(f"missing or invalid integer field: {field}")
-    return int(args[field])
+def _req_int(args: dict[str, Any], field: str, lo: int | None = None, hi: int | None = None) -> int:
+    if field not in args:
+        raise ValueError(f"missing required integer field: {field}")
+    val = args[field]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"field '{field}' must be an integer")
+    if lo is not None and val < lo:
+        raise ValueError(f"field '{field}' must be >= {lo}")
+    if hi is not None and val > hi:
+        raise ValueError(f"field '{field}' must be <= {hi}")
+    return val
+
+
+def _opt_int(args: dict[str, Any], field: str, default: int, lo: int, hi: int) -> int:
+    if field not in args:
+        return default
+    return _req_int(args, field, lo=lo, hi=hi)
 
 
 def call_tool(sess: DesktopSession, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -406,7 +419,7 @@ def call_tool(sess: DesktopSession, name: str, args: dict[str, Any]) -> dict[str
         }
     if name == "click":
         btn = BUTTONS.get(str(args.get("button", "left")), "1")
-        clicks = int(args.get("clicks", 1))
+        clicks = _opt_int(args, "clicks", 1, lo=1, hi=3)
         sess._xdotool("mousemove", str(_req_int(args, "x")), str(_req_int(args, "y")), "click", "--repeat", str(clicks), btn)
         return {"content": [{"type": "text", "text": "ok"}]}
     if name == "move":
@@ -423,7 +436,7 @@ def call_tool(sess: DesktopSession, name: str, args: dict[str, Any]) -> dict[str
         return {"content": [{"type": "text", "text": "ok"}]}
     if name == "scroll":
         btn = SCROLL_MAP.get(str(args.get("direction", "down")), "5")
-        amount = int(args.get("amount", 3))
+        amount = _opt_int(args, "amount", 3, lo=1, hi=30)
         sess._xdotool("mousemove", str(_req_int(args, "x")), str(_req_int(args, "y")), "click", "--repeat", str(amount), btn)
         return {"content": [{"type": "text", "text": "ok"}]}
     if name == "type_text":
@@ -457,8 +470,14 @@ def handle_rpc(sess: DesktopSession, msg: Any) -> dict[str, Any] | None:
     if not isinstance(msg, dict):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}}
 
-    method = msg.get("method")
+    if msg.get("jsonrpc") != "2.0":
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'"}}
+
     req_id = msg.get("id")
+    if "id" in msg and (isinstance(req_id, bool) or not isinstance(req_id, (int, str, type(None)))):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: id must be string, integer, or null"}}
+
+    method = msg.get("method")
     if not isinstance(method, str):
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Invalid Request: method must be string"}}
 

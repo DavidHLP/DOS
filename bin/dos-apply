@@ -149,16 +149,17 @@ apply_system() {
   run $SUDO install -m 0644 "$ROOT_SRC/usr/local/share/dos/guide.txt" /usr/local/share/dos/guide.txt
   run $SUDO install -m 0644 "$REPO_ROOT/VERSION" /etc/dos/version
 
-  # Write unified runtime state (/etc/dos/settings + /var/lib/dos/done) so watchdogs & CLI match bare-metal path
+  # Preserve existing custom /etc/dos/settings keys; only write missing defaults
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf "  [dry-run] write /etc/dos/settings (DOS_USER=%s DOS_ROLE=%s) and /var/lib/dos/done\n" "$TARGET_USER" "$ROLE"
+    printf "  [dry-run] merge /etc/dos/settings (DOS_USER=%s DOS_ROLE=%s)\n" "$TARGET_USER" "$ROLE"
   else
-    $SUDO tee /etc/dos/settings >/dev/null <<EOF
-DOS_USER=${TARGET_USER}
-DOS_ROLE=${ROLE}
-DOS_TUNNEL_UNITS="frpc frpc-aliyun frpc-stcp myworkflow-vpn-client headless-vpn"
-EOF
-    $SUDO touch /var/lib/dos/done
+    $SUDO bash -euo pipefail -c '
+      f=/etc/dos/settings
+      touch "$f"
+      grep -q "^DOS_USER=" "$f"         || printf "DOS_USER=%q\n" "$1" >> "$f"
+      grep -q "^DOS_ROLE=" "$f"         || printf "DOS_ROLE=%q\n" "$2" >> "$f"
+      grep -q "^DOS_TUNNEL_UNITS=" "$f" || echo '\''DOS_TUNNEL_UNITS="frpc frpc-aliyun frpc-stcp myworkflow-vpn-client headless-vpn"'\'' >> "$f"
+    ' _ "$TARGET_USER" "$ROLE"
   fi
 
   # 2. Agent-first system configs (AGENTS.md, gitconfig, profile, hooks, tmux, GTK dark, limits, battery)
@@ -288,6 +289,8 @@ EOF
 
   run $SUDO systemctl daemon-reload
   run $SUDO systemctl enable --now dos-kernel-check.service net-watchdog.timer dos-janitor.timer
+  # Only stamp /var/lib/dos/done AFTER all packages and services succeeded!
+  run $SUDO touch /var/lib/dos/done
 }
 
 apply_user() {

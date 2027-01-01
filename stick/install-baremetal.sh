@@ -71,33 +71,43 @@ print(f"{path} {1 if occupied else 0}")
 PY
 }
 
-# 2. Prevent USB boot-loop re-install: inspect target disk for existing DOS install marker
+# 2. Prevent USB boot-loop re-install: inspect target disk for existing DOS install marker (fail-closed!)
 check_already_installed() {
   local disk="$1"
   local build_id="${DOS_BUILD_ID:-}"
   local tmp_mnt
   tmp_mnt=$(mktemp -d /run/dos-probe.XXXXXX)
   local part
-  for part in $(lsblk -lnpo PATH,FSTYPE "$disk" | awk '$2=="vfat" {print $1}'); do
-    if mount -o ro "$part" "$tmp_mnt" 2>/dev/null; then
-      if [ -f "$tmp_mnt/dos-installed-build-id" ]; then
-        local existing
-        existing=$(tr -d '\r\n' < "$tmp_mnt/dos-installed-build-id" 2>/dev/null || true)
+  while IFS= read -r part; do
+    [ -n "$part" ] || continue
+    if ! mount -o ro "$part" "$tmp_mnt" 2>/dev/null; then
+      rmdir "$tmp_mnt" 2>/dev/null || true
+      log "ERROR: Failed to inspect existing vfat partition $part on $disk; refusing to proceed blindly."
+      return 1
+    fi
+    if [ -e "$tmp_mnt/dos-installed-build-id" ]; then
+      local existing
+      if ! existing=$(tr -d '\r\n' < "$tmp_mnt/dos-installed-build-id"); then
         umount "$tmp_mnt" 2>/dev/null || true
         rmdir "$tmp_mnt" 2>/dev/null || true
-        if [ -n "$existing" ] && [ "$existing" = "$build_id" ]; then
-          log "STOP: Target $disk already completed DOS install for build $build_id. Remove USB drive and reboot!"
-          return 1
-        fi
+        log "ERROR: Unreadable /boot/dos-installed-build-id on $part; refusing to erase."
+        return 1
       fi
       umount "$tmp_mnt" 2>/dev/null || true
+      rmdir "$tmp_mnt" 2>/dev/null || true
+      if [ -n "$existing" ] && [ "$existing" = "$build_id" ]; then
+        log "STOP: Target $disk already completed DOS install for build $build_id. Remove USB drive and reboot!"
+        return 2
+      fi
+    else
+      umount "$tmp_mnt" 2>/dev/null || true
     fi
-  done
+  done < <(lsblk -lnpo PATH,FSTYPE "$disk" | awk '$2=="vfat" {print $1}')
   rmdir "$tmp_mnt" 2>/dev/null || true
   return 0
 }
 
-# 3. Pre-erase network, Wi-Fi, clock, and package mirror verification (NEVER erase disk while offline!)
+# 3. Pre-erase network, Wi-Fi, clock sync BEFORE TLS checks, and pacman mirror verification
 preflight_network_and_clock() {
   if [ -n "${WIFI_SSID:-}" ] && [ -r "$PAYLOAD/wifi.pass" ]; then
     log "Configuring Wi-Fi ($WIFI_SSID) in live installer..."
@@ -111,9 +121,28 @@ preflight_network_and_clock() {
     }
   fi
 
-  log "Verifying internet connectivity & syncing clock before disk erase..."
-  local online=0
+  log "Waiting for basic network route & syncing clock BEFORE TLS checks..."
+  local link_up=0
   for _ in $(seq 1 20); do
+    if ip route show default 2>/dev/null | grep -q '^default'; then
+      link_up=1
+      break
+    fi
+    sleep 2
+  done
+  if [ "$link_up" -ne 1 ]; then
+    log "ERROR: No default network route in live installer. Refusing to erase disk."
+    exit 1
+  fi
+
+  # Sync skewed hardware clock FIRST (clock.py handles expired-cert fallback when BIOS clock is years off)
+  if [ -x "$ROOT_OVERLAY/usr/local/lib/dos/clock.py" ]; then
+    python3 "$ROOT_OVERLAY/usr/local/lib/dos/clock.py" || true
+  fi
+
+  log "Verifying HTTPS internet connectivity & package mirrors before disk erase..."
+  local online=0
+  for _ in $(seq 1 15); do
     if curl -fsS --max-time 5 -o /dev/null https://geo.mirror.pkgbuild.com || \
        curl -fsS --max-time 5 -o /dev/null https://pkgs.tailscale.com; then
       online=1
@@ -122,13 +151,10 @@ preflight_network_and_clock() {
     sleep 3
   done
   if [ "$online" -ne 1 ]; then
-    log "ERROR: Live installer has no internet access. Refusing to erase disk."
+    log "ERROR: Live installer has no HTTPS internet access. Refusing to erase disk."
     exit 1
   fi
 
-  if [ -x "$ROOT_OVERLAY/usr/local/lib/dos/clock.py" ]; then
-    python3 "$ROOT_OVERLAY/usr/local/lib/dos/clock.py" || true
-  fi
   pacman -Sy --noconfirm >/dev/null || {
     log "ERROR: pacman mirror sync failed before disk erase. Aborting safely."
     exit 1
@@ -138,7 +164,12 @@ preflight_network_and_clock() {
 read -r DISK OCCUPIED < <(select_target_disk)
 log "Selected internal disk: $DISK (occupied=$OCCUPIED)"
 
-# Check strict blkid exit code (0=found fs/pt, 2=no fs/pt, other=probe error -> abort!)
+# Verify block device exists and is readable BEFORE trusting blkid exit code 2 (blkid returns 2 for missing/unreadable devs too!)
+if [ ! -b "$DISK" ] || ! dd if="$DISK" of=/dev/null bs=512 count=1 status=none 2>/dev/null; then
+  log "ERROR: Target block device $DISK is missing or unreadable. Aborting safely."
+  exit 1
+fi
+
 set +e
 blkid -p "$DISK" >/dev/null 2>&1
 BLKID_RC=$?
@@ -151,11 +182,17 @@ if [ "$BLKID_RC" -eq 0 ]; then
   OCCUPIED=1
 fi
 
-# Prevent boot-loop re-erase if USB stick was left inserted after an already completed install
-check_already_installed "$DISK" || {
+# Prevent boot-loop re-erase (fail-closed on mount/read errors, safe exit 0 if already installed)
+set +e
+check_already_installed "$DISK"
+ALREADY_RC=$?
+set -e
+if [ "$ALREADY_RC" -eq 2 ]; then
   log "Halting installer safely to avoid re-erasing installed DOS system. Remove USB and power-cycle."
   exit 0
-}
+elif [ "$ALREADY_RC" -ne 0 ]; then
+  exit 1
+fi
 
 if [ "$OCCUPIED" -eq 1 ] && [ "${DOS_ERASE_DISK:-no}" != "yes" ]; then
   log "ERROR: $DISK contains existing partitions/filesystems and DOS_ERASE_DISK != yes. Refusing to erase."

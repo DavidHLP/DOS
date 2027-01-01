@@ -100,17 +100,17 @@ install -m 0600 "$HOST_KEY" "$AIROOT/opt/dos/payload/ssh_host_ed25519_key"
 install -m 0644 "${HOST_KEY}.pub" "$AIROOT/opt/dos/payload/ssh_host_ed25519_key.pub"
 install -m 0644 "$AUTH_KEYS_TMP" "$AIROOT/opt/dos/payload/authorized_keys"
 
-cat > "$AIROOT/opt/dos/payload/settings.env" <<EOF
-DOS_USER=${DOS_USER}
-DOS_HOSTNAME=${DOS_HOSTNAME}
-DOS_ROLE=${DOS_ROLE}
-DOS_TIMEZONE=${DOS_TIMEZONE}
-DOS_ERASE_DISK=${DOS_ERASE_DISK}
-DOS_DISABLE_NVIDIA=${DOS_DISABLE_NVIDIA}
-DOS_POWER_PROFILE=${DOS_POWER_PROFILE}
-DOS_BUILD_ID=${BUILD_ID}
-WIFI_SSID=${WIFI_SSID}
-EOF
+{
+  printf 'DOS_USER=%q\n' "$DOS_USER"
+  printf 'DOS_HOSTNAME=%q\n' "$DOS_HOSTNAME"
+  printf 'DOS_ROLE=%q\n' "$DOS_ROLE"
+  printf 'DOS_TIMEZONE=%q\n' "$DOS_TIMEZONE"
+  printf 'DOS_ERASE_DISK=%q\n' "$DOS_ERASE_DISK"
+  printf 'DOS_DISABLE_NVIDIA=%q\n' "$DOS_DISABLE_NVIDIA"
+  printf 'DOS_POWER_PROFILE=%q\n' "$DOS_POWER_PROFILE"
+  printf 'DOS_BUILD_ID=%q\n' "$BUILD_ID"
+  printf 'WIFI_SSID=%q\n' "$WIFI_SSID"
+} > "$AIROOT/opt/dos/payload/settings.env"
 
 if [ -n "$TS_AUTHKEY_FILE" ] && [ -r "$TS_AUTHKEY_FILE" ]; then
   install -m 0600 "$TS_AUTHKEY_FILE" "$AIROOT/opt/dos/payload/tailscale.authkey"

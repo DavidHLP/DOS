@@ -74,6 +74,29 @@ class TestDesktopMCP(unittest.TestCase):
         assert r3 is not None
         self.assertTrue(r3["result"]["isError"])
 
+        # Round-2 strict JSON-RPC regressions: bad version, bool id, float coord, out-of-range clicks
+        r4 = desktop_mcp.handle_rpc(self.sess, {"jsonrpc": "1.0", "id": 4, "method": "ping"})
+        assert r4 is not None
+        self.assertEqual(r4["error"]["code"], -32600)
+
+        r5 = desktop_mcp.handle_rpc(self.sess, {"jsonrpc": "2.0", "id": True, "method": "ping"})
+        assert r5 is not None
+        self.assertEqual(r5["error"]["code"], -32600)
+
+        r6 = desktop_mcp.handle_rpc(
+            self.sess,
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "click", "arguments": {"x": 1.5, "y": 2}}},
+        )
+        assert r6 is not None
+        self.assertTrue(r6["result"]["isError"])
+
+        r7 = desktop_mcp.handle_rpc(
+            self.sess,
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "click", "arguments": {"x": 10, "y": 20, "clicks": 99}}},
+        )
+        assert r7 is not None
+        self.assertTrue(r7["result"]["isError"])
+
     def test_stale_space_recovers_after_release(self) -> None:
         """Regression: if a space is released externally, ensure_space() detects stale instance_id and reacquires."""
         ds_mod = load_dos_space()

@@ -99,7 +99,7 @@ def rfb_complete_handshake(sock: socket.socket) -> tuple[int, int]:
 class Space:
     def __init__(self, slot: int, key: str, geom: str, spaces_dir: Path) -> None:
         self.slot = slot
-        self.instance_id = uuid.uuid4().hex[:12]
+        self.instance_id = f"sp-{uuid.uuid4().hex[:10]}"
         self.display_num = BASE_DISPLAY + slot
         self.display = f":{self.display_num}"
         self.vnc_port = BASE_VNC_PORT + slot
@@ -154,11 +154,12 @@ class SpaceDaemon:
         try:
             r = subprocess.run(
                 ["systemctl", "--user", "is-system-running"],
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
+                text=True,
                 timeout=2,
             )
-            return r.returncode in (0, 1)
+            return r.stdout.strip() in ("running", "degraded")
         except OSError:
             return False
 
@@ -465,18 +466,21 @@ class SpaceDaemon:
                 for slot in list(self.spaces.keys()):
                     if self._destroy_slot_locked(slot):
                         removed.append(slot)
+                return removed
+            # Match instance_id FIRST so numeric IDs never collide with slot numbers
+            for slot, sp in list(self.spaces.items()):
+                if sp.instance_id == target:
+                    if self._destroy_slot_locked(slot):
+                        removed.append(slot)
+                    return removed
+            if target in self.by_key:
+                slot = self.by_key[target]
+                if self._destroy_slot_locked(slot):
+                    removed.append(slot)
             elif target.isdigit():
                 slot = int(target)
                 if self._destroy_slot_locked(slot):
                     removed.append(slot)
-            elif target in self.by_key:
-                slot = self.by_key[target]
-                if self._destroy_slot_locked(slot):
-                    removed.append(slot)
-            else:
-                for slot, sp in list(self.spaces.items()):
-                    if sp.instance_id == target and self._destroy_slot_locked(slot):
-                        removed.append(slot)
         return removed
 
     def list_spaces(self) -> list[dict[str, Any]]:

@@ -292,7 +292,8 @@ if [ "$SMOKE" = "1" ]; then
     fi
     if [ -x /usr/local/lib/dos/desktop_mcp.py ]; then
       if printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"system_telemetry","arguments":{}}}\n' \
-           | python3 /usr/local/lib/dos/desktop_mcp.py 2>/dev/null | grep -q '"cpus"'; then
+           | python3 /usr/local/lib/dos/desktop_mcp.py 2>/dev/null \
+           | jq -e '.result.content[0].text | fromjson | .cpus >= 1' >/dev/null 2>&1; then
         ok "smoke.mcp" "desktop_mcp.py system_telemetry RPC OK"
       else
         fail "smoke.mcp" "desktop_mcp.py RPC failed"

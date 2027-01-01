@@ -22,10 +22,11 @@ for sf in "${SHELL_FILES[@]}"; do
   bash -n "$sf"
 done
 
-python3 -B -c '
+python3 -B -W error::ResourceWarning -c '
 import ast, sys
 for p in sys.argv[1:]:
-    ast.parse(open(p, encoding="utf-8").read(), filename=p)
+    with open(p, encoding="utf-8") as fh:
+        ast.parse(fh.read(), filename=p)
 ' \
   profiles/net-cn/ssh-route \
   stick/root/usr/local/bin/dos-space \
@@ -41,7 +42,8 @@ if command -v visudo >/dev/null 2>&1; then
   visudo -cf stick/root/etc/sudoers.d/90-dos
 fi
 if command -v nft >/dev/null 2>&1; then
-  if unshare -Urn nft -c -f stick/root/etc/dos/firewall.nft 2>/dev/null; then
+  if unshare -Urn true 2>/dev/null; then
+    unshare -Urn nft -c -f stick/root/etc/dos/firewall.nft
     echo "OK: firewall.nft validated via unshare nft -c -f."
   elif [ "$(id -u)" -eq 0 ]; then
     nft -c -f stick/root/etc/dos/firewall.nft

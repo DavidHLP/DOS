@@ -14,10 +14,13 @@ if command -v paccache >/dev/null 2>&1; then
   paccache -rk2 >/dev/null 2>&1 || true
 fi
 
-# 3. Clean orphaned ephemeral Chrome profile dirs only when no Chromium SingletonLock is active
+# 3. Clean orphaned ephemeral Chrome profile dirs only when no Chromium SingletonLock (symlink!) is present
 for d in /tmp/dos-chrome-ephemeral.*; do
   [ -d "$d" ] || continue
-  [ -e "$d/SingletonLock" ] && continue
+  # Chromium creates SingletonLock as a symlink pointing to <host>-<pid>; -e is FALSE on symlinks!
+  if [ -L "$d/SingletonLock" ] || [ -e "$d/SingletonLock" ]; then
+    continue
+  fi
   find "$d" -maxdepth 0 -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
 done
 

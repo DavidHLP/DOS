@@ -124,6 +124,15 @@ class TestDosSpace(unittest.TestCase):
         self.assertEqual(len(removed_all), 1)
         self.assertEqual(self.daemon.list_spaces(), [])
 
+    def test_release_numeric_instance_id_does_not_collide_with_slot(self) -> None:
+        """Regression: even if an instance_id were all-digits, release() matches instance_id before slot."""
+        s1 = self.daemon.acquire(client_id=1, key="num-id")
+        self.assertTrue(s1["instance_id"].startswith("sp-"))
+        self.daemon.spaces[0].instance_id = "999999999"
+        removed = self.daemon.release("999999999")
+        self.assertEqual(removed, [0])
+        self.assertEqual(self.daemon.list_spaces(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

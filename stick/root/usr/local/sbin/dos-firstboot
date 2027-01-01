@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 # Idempotent stamped first-boot orchestrator for bare-metal DOS nodes.
-# Fails loudly on required steps; preserves retry credentials on failure.
+# Never relies on `errexit` inside `if` constructs; preserves retry credentials on failure.
 set -euo pipefail
 
 STATE="/var/lib/dos"
@@ -11,6 +11,7 @@ mkdir -p "$STATE"
 
 DOS_USER="${DOS_USER:-david}"
 DOS_ROLE="${DOS_ROLE:-dev}"
+OPTIONAL_FAILURES=0
 
 step_required() {
   local name="$1"; shift
@@ -32,15 +33,18 @@ step_optional() {
     return 0
   fi
   echo "[dos-firstboot] running optional step: $name"
-  if "$@"; then
+  local rc=0
+  "$@" || rc=$?
+  if [ "$rc" -eq 0 ]; then
     date -u +"%Y-%m-%dT%H:%M:%SZ" > "$stamp"
   else
-    echo "[dos-firstboot] WARN: optional step '$name' failed; will retry on next run" >&2
+    OPTIONAL_FAILURES=$((OPTIONAL_FAILURES + 1))
+    echo "[dos-firstboot] WARN: optional step '$name' failed (rc=$rc); will retry on next run" >&2
   fi
 }
 
 step_clock() {
-  /usr/local/lib/dos/clock.py
+  /usr/local/lib/dos/clock.py || return 1
 }
 
 step_disable_human_bloat() {
@@ -64,20 +68,18 @@ step_enable_core_services() {
 }
 
 step_install_agents() {
-  # Install Claude Code, Codex, and Playwright CLI into user-writable npm prefix so dos-update-agents works without root
   runuser -u "$DOS_USER" -- bash -euo pipefail -c '
     export NPM_CONFIG_PREFIX="$HOME/.local/share/npm-global"
     mkdir -p "$NPM_CONFIG_PREFIX/bin"
     npm install -g @anthropic-ai/claude-code @openai/codex @playwright/cli
-  '
+  ' || return 1
 }
 
 step_install_t3code() {
-  # Optional: install T3 Code CLI when reachable
   runuser -u "$DOS_USER" -- bash -euo pipefail -c '
     command -v t3 >/dev/null 2>&1 && exit 0
     curl -fsSL https://t3.codes/install.sh | sh
-  '
+  ' || return 1
 }
 
 step_tailscale() {
@@ -85,16 +87,15 @@ step_tailscale() {
     return 0
   fi
   local authkey
-  authkey=$(tr -d '\r\n' < /etc/dos/secrets/tailscale.authkey)
-  # Only delete the authkey AFTER tailscale up succeeds!
-  tailscale up --authkey="$authkey" --ssh=false --operator="$DOS_USER"
+  authkey=$(tr -d '\r\n' < /etc/dos/secrets/tailscale.authkey) || return 1
+  # Explicit && guarantees authkey is NEVER deleted when `tailscale up` fails (even under `|| rc=$?`)
+  tailscale up --authkey="$authkey" --ssh=false --operator="$DOS_USER" || return 1
   rm -f /etc/dos/secrets/tailscale.authkey
 }
 
 step_user_stack() {
   local uid
   uid=$(id -u "$DOS_USER")
-  # Wait for user@UID manager created by loginctl enable-linger
   for _ in $(seq 1 15); do
     [ -S "/run/user/$uid/bus" ] && break
     sleep 1
@@ -108,13 +109,13 @@ step_user_stack() {
 }
 
 step_initial_snapshot() {
-  if command -v snapper >/dev/null 2>&1 && [ -f /etc/snapper/configs/root ]; then
-    snapper -c root create -d "DOS initial install" --cleanup-algorithm number || true
-  fi
+  command -v snapper >/dev/null 2>&1 || return 0
+  [ -f /etc/snapper/configs/root ] || return 0
+  snapper -c root create -d "DOS initial install" --cleanup-algorithm number || return 1
 }
 
 step_history_stamp() {
-  local ver="0.2.0" stage="alpha" commit="local"
+  local ver="0.2.3" stage="alpha" commit="local"
   if [ -r /etc/dos/version ]; then
     ver=$(sed -n '1p' /etc/dos/version)
     stage=$(sed -n '2p' /etc/dos/version)
@@ -122,8 +123,8 @@ step_history_stamp() {
   [ -r /etc/dos/commit ] && commit=$(tr -d '\r\n' < /etc/dos/commit)
   local now
   now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-  printf '{"time":"%s","kind":"install","version":"%s","stage":"%s","commit":"%s","role":"%s","by":"dos-firstboot"}\n' \
-    "$now" "$ver" "$stage" "$commit" "$DOS_ROLE" >> "$STATE/history.jsonl"
+  printf '{"time":"%s","kind":"install","version":"%s","stage":"%s","commit":"%s","role":"%s","optional_failures":%d,"by":"dos-firstboot"}\n' \
+    "$now" "$ver" "$stage" "$commit" "$DOS_ROLE" "$OPTIONAL_FAILURES" >> "$STATE/history.jsonl"
 }
 
 step_optional clock step_clock
@@ -136,5 +137,11 @@ step_required user_stack step_user_stack
 step_optional initial_snapshot step_initial_snapshot
 step_required history_stamp step_history_stamp
 
-touch "$STATE/done"
-echo "[dos-firstboot] DOS node provisioning complete."
+if [ "$OPTIONAL_FAILURES" -eq 0 ]; then
+  rm -f "$STATE/partial"
+  touch "$STATE/done"
+  echo "[dos-firstboot] DOS node provisioning complete."
+else
+  printf "optional_failures=%d\n" "$OPTIONAL_FAILURES" > "$STATE/partial"
+  echo "[dos-firstboot] Core provisioning succeeded, but $OPTIONAL_FAILURES optional step(s) failed; rerun dos-firstboot on next boot." >&2
+fi
