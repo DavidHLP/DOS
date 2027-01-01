@@ -173,6 +173,11 @@ class DesktopSession:
         self.session_key = resolve_session_key(env)
 
     def _close_conn_locked(self) -> None:
+        if self.conn_io is not None:
+            try:
+                self.conn_io.close()
+            except OSError:
+                pass
         if self.conn is not None:
             try:
                 self.conn.close()
@@ -181,6 +186,10 @@ class DesktopSession:
         self.conn = None
         self.conn_io = None
         self.space = {}
+
+    def close(self) -> None:
+        with self.lock:
+            self._close_conn_locked()
 
     def _rpc_locked(self, req: dict[str, Any]) -> dict[str, Any]:
         assert self.conn_io is not None
@@ -500,24 +509,27 @@ def handle_rpc(sess: DesktopSession, msg: Any) -> dict[str, Any] | None:
 
 def main() -> int:
     sess = DesktopSession()
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError as exc:
-            out = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
-            sys.stdout.write(json.dumps(out) + "\n")
-            sys.stdout.flush()
-            continue
-        try:
-            resp = handle_rpc(sess, msg)
-        except Exception as exc:
-            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": str(exc)}}
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                out = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
+                sys.stdout.write(json.dumps(out) + "\n")
+                sys.stdout.flush()
+                continue
+            try:
+                resp = handle_rpc(sess, msg)
+            except Exception as exc:
+                resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": str(exc)}}
+            if resp is not None:
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+    finally:
+        sess.close()
     return 0
 
 

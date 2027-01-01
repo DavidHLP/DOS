@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "=== [1/6] Per-file Shell & Python syntax checks ==="
+echo "=== [1/7] Per-file Shell & Python syntax checks ==="
 SHELL_FILES=(
   bin/agent-display bin/dos-doctor bin/dos-apply
   stick/build.sh stick/install-baremetal.sh stick/flash.sh stick/find.sh stick/wait.sh stick/secret.sh stick/desktop.sh stick/github.sh
@@ -33,13 +33,28 @@ for p in sys.argv[1:]:
   stick/root/usr/local/lib/dos/clock.py
 echo "OK: all ${#SHELL_FILES[@]} shell scripts + 4 Python modules passed syntax checks."
 
-echo "=== [2/6] Secret & PII leak guard ==="
+echo "=== [2/7] Secret & PII leak guard ==="
 ./tests/check-no-secrets.sh
 
-echo "=== [3/6] Python unittest suite ==="
+echo "=== [3/7] Real sudoers & nftables syntax checks ==="
+if command -v visudo >/dev/null 2>&1; then
+  visudo -cf stick/root/etc/sudoers.d/90-dos
+fi
+if command -v nft >/dev/null 2>&1; then
+  if unshare -Urn nft -c -f stick/root/etc/dos/firewall.nft 2>/dev/null; then
+    echo "OK: firewall.nft validated via unshare nft -c -f."
+  elif [ "$(id -u)" -eq 0 ]; then
+    nft -c -f stick/root/etc/dos/firewall.nft
+    echo "OK: firewall.nft validated via nft -c -f."
+  else
+    echo "SKIP: nft -c -f requires userns or root."
+  fi
+fi
+
+echo "=== [4/7] Python unittest suite ==="
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py' -v
 
-echo "=== [4/6] dos-apply & stick/build.sh dry-run matrix ==="
+echo "=== [5/7] dos-apply & stick/build.sh dry-run matrix ==="
 ./bin/dos-apply --role base --dry-run >/dev/null
 ./bin/dos-apply --role service --skip-system --dry-run >/dev/null
 ./bin/dos-apply --role dev --dedicated --disable-nvidia --install-ssh-route --clear-mise-cache --dry-run >/dev/null
@@ -49,12 +64,12 @@ printf "%s\n" "$REMOTE_DRY" | grep -q -- "--install-ssh-route"
 DRY_RUN=1 ./stick/build.sh >/dev/null
 echo "OK: all dry-run matrices passed."
 
-echo "=== [5/6] dos-doctor --share redaction check ==="
+echo "=== [6/7] dos-doctor --share redaction check ==="
 DOC_OUT=$(./bin/dos-doctor --share || true)
 printf "%s\n" "$DOC_OUT" | grep -q "<redacted-host>"
 echo "OK: dos-doctor --share redacted host label."
 
-echo "=== [6/6] agent-display CLI check ==="
+echo "=== [7/7] agent-display CLI check ==="
 ./bin/agent-display list >/dev/null
 if ./bin/agent-display invalid-cmd >/dev/null 2>&1; then
   echo "FAIL: agent-display accepted invalid command" >&2

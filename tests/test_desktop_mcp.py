@@ -106,6 +106,7 @@ class TestDesktopMCP(unittest.TestCase):
                 self.assertEqual(launched["instance_id"], sp2["instance_id"])
                 self.assertEqual(launched["slice"], sp2["slice"])
             finally:
+                sess.close()
                 daemon.stop_event.set()
                 t.join(timeout=3)
                 desktop_mcp.SPACES_DIR = old_spaces

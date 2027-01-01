@@ -4,13 +4,20 @@
 # Register DOS desktop_mcp.py into Claude Code and Codex and activate dos-spaced on a remote host.
 set -euo pipefail
 
+DOS_HOME="${DOS_HOME:-$HOME/.config/dos}"
 HOST="${1:-}"
 if [ -z "$HOST" ]; then
-  echo "Usage: stick/desktop.sh <ssh-host>" >&2
+  echo "Usage: stick/desktop.sh <ssh-host-or-dos-name>" >&2
   exit 2
 fi
+TARGET="$HOST"
+if [ -r "$DOS_HOME/${HOST}.target" ] && ! ssh -G "$HOST" 2>/dev/null | grep -q "^hostname "; then
+  TARGET=$(tr -d '\r\n' < "$DOS_HOME/${HOST}.target")
+elif [ -r "$DOS_HOME/${HOST}.target" ] && [ "$(ssh -G "$HOST" 2>/dev/null | awk '/^hostname /{print $2}')" = "$HOST" ]; then
+  TARGET=$(tr -d '\r\n' < "$DOS_HOME/${HOST}.target")
+fi
 
-ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" 'bash -euo pipefail' <<'REMOTE'
+ssh -o ConnectTimeout=8 -o BatchMode=yes "$TARGET" 'bash -euo pipefail' <<'REMOTE'
 # 1. Start and verify dos-spaced
 systemctl --user daemon-reload
 systemctl --user enable --now dos-spaced.service

@@ -6,9 +6,22 @@ on:
   pull_request:
 
 jobs:
-  verify:
+  ubuntu-verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Run DOS test suite
+        run: ./tests/run-tests.sh
+
+  arch-live-verify:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Arch runtime & GUI stack
+        run: |
+          pacman -Syu --noconfirm --needed \
+            bash python git jq sudo nftables tigervnc openbox xdotool imagemagick
+      - name: Run full DOS test suite (including live Xvnc + desktop_mcp + nftables + visudo)
         run: ./tests/run-tests.sh

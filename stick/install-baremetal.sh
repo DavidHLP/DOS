@@ -203,22 +203,24 @@ mkfs.fat -F32 -n DOSBOOT "$P_BOOT"
 mkfs.btrfs -f -L DOSROOT "$P_ROOT"
 [ "$SEPARATE_T3" -eq 1 ] && mkfs.ext4 -F -L DOST3 "$P_T3"
 
-# 5. Create Btrfs subvolumes (@, @home, @tmp, @log, @pkg, and @t3 fallback)
+# 5. Create Btrfs subvolumes (@, @home, @tmp, @log, @pkg, @snapshots, and @t3 fallback)
 mount "$P_ROOT" /mnt
-for sv in @ @home @tmp @log @pkg; do
+for sv in @ @home @tmp @log @pkg @snapshots; do
   btrfs subvolume create "/mnt/$sv"
 done
 [ "$SEPARATE_T3" -eq 0 ] && btrfs subvolume create /mnt/@t3
 chmod 1777 /mnt/@tmp
+chmod 750 /mnt/@snapshots
 umount /mnt
 
 BOPTS="rw,noatime,compress=zstd:1,ssd,space_cache=v2"
 mount -o "${BOPTS},subvol=@" "$P_ROOT" /mnt
-mkdir -p /mnt/{boot,home,tmp,var/log,var/cache/pacman/pkg,var/lib/t3}
-mount -o "${BOPTS},subvol=@home" "$P_ROOT" /mnt/home
-mount -o "${BOPTS},subvol=@tmp"  "$P_ROOT" /mnt/tmp
-mount -o "${BOPTS},subvol=@log"  "$P_ROOT" /mnt/var/log
-mount -o "${BOPTS},subvol=@pkg"  "$P_ROOT" /mnt/var/cache/pacman/pkg
+mkdir -p /mnt/{boot,home,tmp,var/log,var/cache/pacman/pkg,var/lib/t3,.snapshots}
+mount -o "${BOPTS},subvol=@home"      "$P_ROOT" /mnt/home
+mount -o "${BOPTS},subvol=@tmp"       "$P_ROOT" /mnt/tmp
+mount -o "${BOPTS},subvol=@log"       "$P_ROOT" /mnt/var/log
+mount -o "${BOPTS},subvol=@pkg"       "$P_ROOT" /mnt/var/cache/pacman/pkg
+mount -o "${BOPTS},subvol=@snapshots" "$P_ROOT" /mnt/.snapshots
 if [ "$SEPARATE_T3" -eq 1 ]; then
   mount -o rw,noatime "$P_T3" /mnt/var/lib/t3
 else
@@ -226,6 +228,7 @@ else
 fi
 mount "$P_BOOT" /mnt/boot
 chmod 1777 /mnt/tmp
+chmod 750 /mnt/.snapshots
 
 # 6. Base Arch/Omarchy-aligned package installation (includes avahi/nss-mdns for reliable .local LAN discovery)
 log "Running pacstrap..."

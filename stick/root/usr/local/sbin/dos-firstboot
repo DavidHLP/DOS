@@ -64,8 +64,20 @@ step_enable_core_services() {
 }
 
 step_install_agents() {
-  # Install Claude Code, Codex, and Playwright CLI globally via npm (best-effort optional if registry blocked)
-  npm install -g @anthropic-ai/claude-code @openai/codex @playwright/cli
+  # Install Claude Code, Codex, and Playwright CLI into user-writable npm prefix so dos-update-agents works without root
+  runuser -u "$DOS_USER" -- bash -euo pipefail -c '
+    export NPM_CONFIG_PREFIX="$HOME/.local/share/npm-global"
+    mkdir -p "$NPM_CONFIG_PREFIX/bin"
+    npm install -g @anthropic-ai/claude-code @openai/codex @playwright/cli
+  '
+}
+
+step_install_t3code() {
+  # Optional: install T3 Code CLI when reachable
+  runuser -u "$DOS_USER" -- bash -euo pipefail -c '
+    command -v t3 >/dev/null 2>&1 && exit 0
+    curl -fsSL https://t3.codes/install.sh | sh
+  '
 }
 
 step_tailscale() {
@@ -118,6 +130,7 @@ step_optional clock step_clock
 step_required disable_human_bloat step_disable_human_bloat
 step_required enable_core_services step_enable_core_services
 step_optional install_agents step_install_agents
+step_optional install_t3code step_install_t3code
 step_optional tailscale step_tailscale
 step_required user_stack step_user_stack
 step_optional initial_snapshot step_initial_snapshot

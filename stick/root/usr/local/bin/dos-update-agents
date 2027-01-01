@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
-# Safe background updater for DOS agent CLIs (never interrupts active agent turns).
+# Safe background updater for DOS agent CLIs running in user scope (zero EACCES).
 set -euo pipefail
+
+export NPM_CONFIG_PREFIX="${NPM_CONFIG_PREFIX:-$HOME/.local/share/npm-global}"
+export PATH="$HOME/.local/bin:$NPM_CONFIG_PREFIX/bin:$HOME/.local/share/mise/shims:$PATH"
 
 log() { logger -t dos-update-agents "$*"; echo "[dos-update-agents] $*"; }
 
-# Update global npm-managed agent CLIs if installed in user/writable prefix
-if command -v npm >/dev/null 2>&1; then
+# Update user-writable npm-global agent CLIs
+if command -v npm >/dev/null 2>&1 && [ -w "$NPM_CONFIG_PREFIX" ]; then
   for pkg in @anthropic-ai/claude-code @openai/codex; do
     if npm list -g --depth=0 "$pkg" >/dev/null 2>&1; then
-      log "Updating $pkg..."
+      log "Updating $pkg in $NPM_CONFIG_PREFIX..."
       npm install -g "${pkg}@latest" >/dev/null 2>&1 || log "WARN: failed updating $pkg"
     fi
   done

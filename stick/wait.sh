@@ -5,6 +5,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DOS_HOME="${DOS_HOME:-$HOME/.config/dos}"
 HOST_NAME="${1:-dos}"
 DOS_USER="${DOS_USER:-$(whoami)}"
 TIMEOUT="${DOS_WAIT_TIMEOUT:-900}"
@@ -25,7 +26,10 @@ echo "Waiting for dos-firstboot completion on ${DOS_USER}@${ADDR}..."
 while [ $(($(date +%s) - START)) -lt "$TIMEOUT" ]; do
   if ssh -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=accept-new "${DOS_USER}@${ADDR}" \
        'test -f /var/lib/dos/done' 2>/dev/null; then
-    echo "ready: ${ADDR}"
+    mkdir -p "$DOS_HOME"
+    umask 077
+    printf "%s@%s\n" "$DOS_USER" "$ADDR" > "$DOS_HOME/${HOST_NAME}.target"
+    echo "ready: ${ADDR} (saved target to $DOS_HOME/${HOST_NAME}.target)"
     exit 0
   fi
   sleep 5
