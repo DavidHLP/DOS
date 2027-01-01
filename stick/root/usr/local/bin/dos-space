@@ -323,6 +323,19 @@ class SpaceDaemon:
                         proc.terminate()
                     except OSError:
                         pass
+        for proc in (*sp.launched_procs, sp.wm_proc, sp.xvnc_proc):
+            if proc is not None:
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
         if not self.dry_run and self._has_systemd_user:
             subprocess.run(
                 ["systemctl", "--user", "stop", sp.slice_name],
