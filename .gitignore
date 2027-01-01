@@ -1,0 +1,18 @@
+# Local private fleet inventory and overrides
+fleet.env
+*.local
+*.local.*
+.env
+.env.*
+
+# Secrets and keys
+*.key
+*.pem
+*.secret
+secrets/
+
+# Editor / OS artifacts
+.DS_Store
+*.swp
+*.bak
+*.log

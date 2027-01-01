@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+ROLE="base"
+HOST=""
+SKIP_SYSTEM=0
+SKIP_USER=0
+DISABLE_NVIDIA=0
+CLEAR_MISE_CACHE=0
+DRY_RUN=0
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  dos-apply [options]
+
+Options:
+  --role <role>        base | service | dev | vps (default: base)
+  --host <ssh-alias>   Run on a remote SSH host (copies repo to temp dir and runs there)
+  --skip-system        Skip sudo system-level changes (only apply user-level configs)
+  --skip-user          Skip user-level changes
+  --disable-nvidia     Persistently blacklist NVIDIA & enable PCIe D3cold power-down (Omarchy/Arch)
+  --clear-mise-cache   Run `mise cache clear`
+  --dry-run            Show actions without making changes
+  -h, --help           Show this help
+USAGE
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --role) ROLE="${2:-base}"; shift 2 ;;
+    --host) HOST="${2:-}"; shift 2 ;;
+    --skip-system) SKIP_SYSTEM=1; shift ;;
+    --skip-user) SKIP_USER=1; shift ;;
+    --disable-nvidia) DISABLE_NVIDIA=1; shift ;;
+    --clear-mise-cache) CLEAR_MISE_CACHE=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+case "$ROLE" in
+  base|service|dev|vps) ;;
+  *) echo "Invalid --role: $ROLE" >&2; exit 2 ;;
+esac
+
+# Remote execution wrapper
+if [ -n "$HOST" ]; then
+  REMOTE_ARGS=(--role "$ROLE")
+  [ "$SKIP_SYSTEM" -eq 1 ] && REMOTE_ARGS+=(--skip-system)
+  [ "$SKIP_USER" -eq 1 ] && REMOTE_ARGS+=(--skip-user)
+  [ "$DISABLE_NVIDIA" -eq 1 ] && REMOTE_ARGS+=(--disable-nvidia)
+  [ "$CLEAR_MISE_CACHE" -eq 1 ] && REMOTE_ARGS+=(--clear-mise-cache)
+  [ "$DRY_RUN" -eq 1 ] && REMOTE_ARGS+=(--dry-run)
+
+  REMOTE_TMP=$(ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" 'mktemp -d /tmp/dos-apply.XXXXXX')
+  trap 'ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" "rm -rf \"$REMOTE_TMP\"" 2>/dev/null || true' EXIT
+  tar -C "$REPO_ROOT" -cf - bin profiles | ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" "tar -C '$REMOTE_TMP' -xf -"
+  ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" "bash '$REMOTE_TMP/bin/dos-apply' ${REMOTE_ARGS[*]}"
+  exit $?
+fi
+
+log() { printf "[dos-apply] %s\n" "$*"; }
+run() {
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf "  [dry-run] %s\n" "$*"
+  else
+    "$@"
+  fi
+}
+
+apply_user() {
+  log "Applying user-level configuration (role=$ROLE)..."
+
+  # 1. Install agent-display helper
+  run mkdir -p "$HOME/.local/bin"
+  run install -m 0755 "$REPO_ROOT/bin/agent-display" "$HOME/.local/bin/agent-display"
+
+  # 2. Apply t3code.service cgroup memory limits (hot-applied without restarting t3code)
+  local limits_src=""
+  if [ "$ROLE" = "service" ]; then
+    limits_src="$REPO_ROOT/profiles/role-service/t3code-limits.conf"
+  elif [ "$ROLE" = "dev" ]; then
+    limits_src="$REPO_ROOT/profiles/role-dev/t3code-limits.conf"
+  fi
+
+  if [ -n "$limits_src" ] && systemctl --user list-unit-files t3code.service >/dev/null 2>&1; then
+    run mkdir -p "$HOME/.config/systemd/user/t3code.service.d"
+    run install -m 0644 "$limits_src" "$HOME/.config/systemd/user/t3code.service.d/10-limits.conf"
+    run systemctl --user daemon-reload
+    local m_high m_max m_swap
+    m_high=$(awk -F= '/^MemoryHigh=/{print $2}' "$limits_src")
+    m_max=$(awk -F= '/^MemoryMax=/{print $2}' "$limits_src")
+    m_swap=$(awk -F= '/^MemorySwapMax=/{print $2}' "$limits_src")
+    if systemctl --user is-active t3code.service >/dev/null 2>&1; then
+      run systemctl --user set-property --runtime t3code.service \
+        "MemoryHigh=$m_high" "MemoryMax=$m_max" "MemorySwapMax=$m_swap"
+    fi
+  fi
+
+  # 3. Ensure pnpm is available via mise when mise is installed
+  if command -v mise >/dev/null 2>&1 && ! command -v pnpm >/dev/null 2>&1; then
+    run mise use -g pnpm@latest
+  fi
+
+  # 4. Optional mise cache cleanup
+  if [ "$CLEAR_MISE_CACHE" -eq 1 ] && command -v mise >/dev/null 2>&1; then
+    run mise cache clear
+  fi
+}
+
+apply_system() {
+  log "Applying system-level configuration (role=$ROLE, disable_nvidia=$DISABLE_NVIDIA)..."
+  log "Note: CPU power profile (e.g. power-saver) and LUKS2 kernel.panic=0 are intentionally preserved."
+
+  local SUDO="sudo"
+  [ "$(id -u)" -eq 0 ] && SUDO=""
+
+  # 1. Move /tmp off RAM tmpfs to Btrfs @tmp subvolume (when root is Btrfs)
+  local root_fs
+  root_fs=$(findmnt -no FSTYPE / 2>/dev/null || echo "")
+  if [ "$root_fs" = "btrfs" ] && [ "$ROLE" != "vps" ]; then
+    if ! grep -qE '^[^#]*[[:space:]]+/tmp[[:space:]]+' /etc/fstab; then
+      local root_uuid
+      root_uuid=$(findmnt -no UUID /)
+      if [ "$DRY_RUN" -eq 1 ]; then
+        printf "  [dry-run] create Btrfs @tmp subvolume on UUID=%s and append /tmp to /etc/fstab\n" "$root_uuid"
+      else
+        $SUDO bash -euo pipefail -c '
+          ROOT_UUID="$1"
+          MNT=$(mktemp -d /run/btrfs-top.XXXXXX)
+          trap "umount \"$MNT\" 2>/dev/null || true; rmdir \"$MNT\" 2>/dev/null || true" EXIT
+          mount -o subvolid=5 "UUID=$ROOT_UUID" "$MNT"
+          [ -d "$MNT/@tmp" ] || btrfs subvolume create "$MNT/@tmp"
+          chmod 1777 "$MNT/@tmp"
+          umount "$MNT"
+          rmdir "$MNT"
+          trap - EXIT
+          cp -a /etc/fstab /etc/fstab.bak-dos
+          printf "\n# DOS: persistent Btrfs /tmp subvolume (off RAM tmpfs, excluded from Snapper)\nUUID=%s\t/tmp      \tbtrfs     \trw,noatime,compress=zstd:1,ssd,space_cache=v2,subvol=/@tmp\t0 0\n" "$ROOT_UUID" >> /etc/fstab
+        ' _ "$root_uuid"
+      fi
+    fi
+    run $SUDO install -m 0644 "$REPO_ROOT/profiles/base/tmpfiles-tmp-clean.conf" /etc/tmpfiles.d/10-tmp-clean.conf
+    run $SUDO systemctl unmask tmp.mount || true
+    run $SUDO systemctl daemon-reload
+  fi
+
+  # 2. Disable sleep / suspend / hibernate (skip lid config on VPS)
+  if [ "$ROLE" != "vps" ]; then
+    run $SUDO systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+    run $SUDO mkdir -p /etc/systemd/logind.conf.d
+    run $SUDO install -m 0644 "$REPO_ROOT/profiles/base/logind-no-sleep.conf" /etc/systemd/logind.conf.d/40-no-sleep.conf
+  fi
+
+  # 3. Install isolated virtual display stack (Xvnc + OpenBox + xdotool)
+  if command -v pacman >/dev/null 2>&1; then
+    run $SUDO pacman -S --needed --noconfirm tigervnc openbox xdotool
+  elif command -v apt-get >/dev/null 2>&1; then
+    run $SUDO apt-get update
+    run $SUDO apt-get install -y tigervnc-standalone-server openbox xdotool
+  fi
+
+  # 4. Tighten Snapper retention to keep /boot healthy
+  if [ -f /etc/snapper/configs/root ]; then
+    run $SUDO sed -i -E 's/^NUMBER_LIMIT=.*/NUMBER_LIMIT="3"/; s/^NUMBER_LIMIT_IMPORTANT=.*/NUMBER_LIMIT_IMPORTANT="3"/' /etc/snapper/configs/root
+  fi
+
+  # 5. Optional: permanently disable NVIDIA discrete GPU & allow PCIe D3cold
+  if [ "$DISABLE_NVIDIA" -eq 1 ]; then
+    local nv_dir="$REPO_ROOT/profiles/role-dev/nvidia-d3cold"
+    if [ -f /etc/modprobe.d/nvidia.conf ]; then
+      run $SUDO mv /etc/modprobe.d/nvidia.conf /etc/modprobe.d/nvidia.conf.bak-disabled
+    fi
+    run $SUDO install -m 0644 "$nv_dir/99-disable-nvidia.conf" /etc/modprobe.d/99-disable-nvidia.conf
+
+    if [ -d /etc/mkinitcpio.conf.d ]; then
+      if [ -f /etc/mkinitcpio.conf.d/nvidia.conf ]; then
+        run $SUDO mv /etc/mkinitcpio.conf.d/nvidia.conf /etc/mkinitcpio.conf.d/nvidia.conf.bak-disabled
+      fi
+      run $SUDO install -m 0644 "$nv_dir/zz-disable-nvidia.conf" /etc/mkinitcpio.conf.d/zz-disable-nvidia.conf
+    fi
+
+    if [ -d /etc/limine-entry-tool.d ]; then
+      run $SUDO install -m 0644 "$nv_dir/99-disable-nvidia-cmdline.conf" /etc/limine-entry-tool.d/99-disable-nvidia.conf
+    fi
+
+    run $SUDO install -m 0644 "$nv_dir/80-disable-nvidia-dgpu.rules" /etc/udev/rules.d/80-disable-nvidia-dgpu.rules
+    run $SUDO udevadm control --reload-rules
+
+    if command -v limine-update >/dev/null 2>&1; then
+      run $SUDO limine-update
+    elif command -v mkinitcpio >/dev/null 2>&1; then
+      run $SUDO mkinitcpio -P
+    fi
+  fi
+}
+
+[ "$SKIP_USER" -eq 0 ] && apply_user
+[ "$SKIP_SYSTEM" -eq 0 ] && apply_system
+
+log "Done."

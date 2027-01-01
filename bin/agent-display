@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/agent-displays"
+mkdir -p "$STATE_DIR"
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  agent-display start [name] [WxH]   Start isolated Xvnc + OpenBox display (default: default 1280x800)
+  agent-display stop <name|all>      Stop a named display or all displays
+  agent-display list                 List active agent displays
+  agent-display run <name> <cmd...>  Run a command inside named display (auto-starts if needed)
+USAGE
+}
+
+is_alive() {
+  local pid="$1"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+find_free_display() {
+  local n
+  for n in $(seq 100 139); do
+    if [ ! -e "/tmp/.X${n}-lock" ] && [ ! -S "/tmp/.X11-unix/X${n}" ]; then
+      echo "$n"
+      return 0
+    fi
+  done
+  echo "No free display in :100..:139" >&2
+  return 1
+}
+
+start_display() {
+  local name="${1:-default}"
+  local geom="${2:-1280x800}"
+  local dir="$STATE_DIR/$name"
+
+  if [ -f "$dir/xvnc.pid" ] && is_alive "$(cat "$dir/xvnc.pid")"; then
+    cat "$dir/display"
+    return 0
+  fi
+
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  local num
+  num=$(find_free_display)
+  local disp=":$num"
+
+  Xvnc "$disp" -localhost yes -SecurityTypes None -AlwaysShared -geometry "$geom" -depth 24 >"$dir/xvnc.log" 2>&1 &
+  local xvnc_pid=$!
+
+  local i
+  for i in $(seq 1 30); do
+    [ -S "/tmp/.X11-unix/X${num}" ] && break
+    sleep 0.1
+  done
+  if ! is_alive "$xvnc_pid"; then
+    echo "Failed to start Xvnc on $disp (see $dir/xvnc.log)" >&2
+    return 1
+  fi
+
+  DISPLAY="$disp" openbox >"$dir/openbox.log" 2>&1 &
+  local wm_pid=$!
+
+  printf "%s\n" "$disp" > "$dir/display"
+  printf "%s\n" "$xvnc_pid" > "$dir/xvnc.pid"
+  printf "%s\n" "$wm_pid" > "$dir/openbox.pid"
+  printf "%s\n" "$geom" > "$dir/geometry"
+  echo "$disp"
+}
+
+stop_one() {
+  local name="$1"
+  local dir="$STATE_DIR/$name"
+  [ -d "$dir" ] || return 0
+  for pf in "$dir/openbox.pid" "$dir/xvnc.pid"; do
+    if [ -f "$pf" ]; then
+      local pid
+      pid=$(cat "$pf")
+      is_alive "$pid" && kill "$pid" 2>/dev/null || true
+    fi
+  done
+  rm -rf "$dir"
+}
+
+list_displays() {
+  local d name disp pid geom
+  for d in "$STATE_DIR"/*; do
+    [ -d "$d" ] || continue
+    name=$(basename "$d")
+    pid=$(cat "$d/xvnc.pid" 2>/dev/null || true)
+    if is_alive "$pid"; then
+      disp=$(cat "$d/display" 2>/dev/null || echo "?")
+      geom=$(cat "$d/geometry" 2>/dev/null || echo "?")
+      printf "%s\tDISPLAY=%s\tGEOM=%s\tPID=%s\n" "$name" "$disp" "$geom" "$pid"
+    else
+      rm -rf "$d"
+    fi
+  done
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  start)
+    shift
+    start_display "${1:-default}" "${2:-1280x800}"
+    ;;
+  stop)
+    shift
+    target="${1:-}"
+    [ -n "$target" ] || { usage >&2; exit 2; }
+    if [ "$target" = "all" ]; then
+      for d in "$STATE_DIR"/*; do
+        [ -d "$d" ] && stop_one "$(basename "$d")"
+      done
+    else
+      stop_one "$target"
+    fi
+    ;;
+  list)
+    list_displays
+    ;;
+  run)
+    shift
+    name="${1:-}"; shift || true
+    [ -n "$name" ] && [ "$#" -gt 0 ] || { usage >&2; exit 2; }
+    disp=$(start_display "$name")
+    DISPLAY="$disp" exec "$@"
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

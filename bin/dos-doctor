@@ -1,0 +1,259 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+HOST=""
+ROLE="auto"
+SHARE=0
+RUN_ALL=0
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  dos-doctor [options]
+
+Options:
+  --host <ssh-alias>   Run check on a remote SSH host
+  --all                Run check on every entry in fleet.env (DOS_FLEET)
+  --role <role>        auto | service | dev | vps (default: auto)
+  --share              Redact hostnames, usernames, and Tailscale IPs
+  -h, --help           Show this help
+USAGE
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --host)
+      HOST="${2:-}"; shift 2 ;;
+    --role)
+      ROLE="${2:-auto}"; shift 2 ;;
+    --share)
+      SHARE=1; shift ;;
+    --all)
+      RUN_ALL=1; shift ;;
+    -h|--help)
+      usage; exit 0 ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2 ;;
+  esac
+done
+
+run_probe() {
+  local target_host="$1"
+  local target_role="$2"
+  local share_flag="$3"
+
+  local probe_script
+  read -r -d '' probe_script <<'EOF' || true
+set -uo pipefail
+ROLE="${1:-auto}"
+SHARE="${2:-0}"
+
+OK=0; WARN=0; FAIL=0
+ok()   { OK=$((OK+1));   printf "  [OK]   %-18s %s\n" "$1" "$2"; }
+warn() { WARN=$((WARN+1)); printf "  [WARN] %-18s %s\n" "$1" "$2"; }
+fail() { FAIL=$((FAIL+1)); printf "  [FAIL] %-18s %s\n" "$1" "$2"; }
+
+HOST_LABEL=$(hostname 2>/dev/null || echo unknown)
+[ "$SHARE" = "1" ] && HOST_LABEL="<redacted-host>"
+OS_NAME=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-$NAME}" || uname -s)
+KERNEL=$(uname -r)
+UPTIME=$(uptime -p 2>/dev/null || uptime)
+
+printf "=== DOS Doctor: %s (role=%s) ===\n" "$HOST_LABEL" "$ROLE"
+printf "  System: %s | Kernel: %s | %s\n" "$OS_NAME" "$KERNEL" "$UPTIME"
+
+# 1. Default shell
+USER_SHELL=$(getent passwd "$(whoami)" | cut -d: -f7)
+if [ "$USER_SHELL" = "/usr/bin/bash" ] || [ "$USER_SHELL" = "/bin/bash" ]; then
+  ok "shell" "$USER_SHELL"
+else
+  warn "shell" "$USER_SHELL (agents perform best on bash)"
+fi
+
+# 2. Power profile & temps
+PP=$(powerprofilesctl get 2>/dev/null || echo "N/A")
+TEMPS=""
+for h in /sys/class/hwmon/hwmon*; do
+  [ -r "$h/temp1_input" ] || continue
+  n=$(cat "$h/name" 2>/dev/null || true)
+  t=$(cat "$h/temp1_input" 2>/dev/null || true)
+  case "$n" in
+    k10temp|coretemp|amdgpu|acpitz|nvme)
+      TEMPS="${TEMPS}${n}=$((t/1000))C " ;;
+  esac
+done
+ok "power/thermal" "profile=$PP ${TEMPS:-temps=N/A}"
+
+# 3. NVIDIA dGPU power state
+NV_DEV=""
+for d in /sys/bus/pci/devices/*; do
+  if grep -qi "0x10de" "$d/vendor" 2>/dev/null; then
+    cls=$(cat "$d/class" 2>/dev/null || true)
+    case "$cls" in
+      0x03*) NV_DEV="$d" ;;
+    esac
+  fi
+done
+if [ -n "$NV_DEV" ]; then
+  pstate=$(cat "$NV_DEV/power_state" 2>/dev/null || echo "?")
+  pdrv=$(basename "$(readlink "$NV_DEV/driver" 2>/dev/null)" 2>/dev/null || echo "none")
+  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+    ok "gpu.nvidia" "active ($pstate, driver=$pdrv, nvidia-smi OK)"
+  elif [ "$pstate" = "D3cold" ] || [ "$pstate" = "D3hot" ]; then
+    ok "gpu.nvidia" "suspended ($pstate, driver=$pdrv)"
+  else
+    warn "gpu.nvidia" "stuck in $pstate (driver=$pdrv) while nvidia-smi failed (idle heat risk)"
+  fi
+else
+  # Check if AMD/Intel root port 0000:00:01.1 is in D3cold
+  if [ -r /sys/bus/pci/devices/0000:00:01.1/power_state ]; then
+    rp_state=$(cat /sys/bus/pci/devices/0000:00:01.1/power_state 2>/dev/null || echo "?")
+    ok "gpu.dgpu" "no active NVIDIA PCI device (root port 0000:00:01.1=$rp_state)"
+  else
+    ok "gpu.dgpu" "no NVIDIA discrete GPU present"
+  fi
+fi
+
+# 4. /tmp mount (live & configured)
+TMP_FS=$(findmnt -no FSTYPE /tmp 2>/dev/null || echo "unknown")
+TMP_UNIT_FS=$(systemctl cat tmp.mount 2>/dev/null | awk -F= '/^Type=/{print $2; exit}')
+if [ "$TMP_FS" != "tmpfs" ]; then
+  ok "tmp.mount" "on disk ($TMP_FS)"
+elif [ -n "$TMP_UNIT_FS" ] && [ "$TMP_UNIT_FS" != "tmpfs" ]; then
+  ok "tmp.mount" "configured for disk ($TMP_UNIT_FS), takes effect on next reboot (currently tmpfs)"
+else
+  warn "tmp.mount" "mounted on RAM (tmpfs); parallel agents may exhaust memory"
+fi
+
+# 5. /boot usage
+if mountpoint -q /boot 2>/dev/null; then
+  BOOT_PCT=$(df -P /boot | awk 'NR==2{gsub("%","",$5); print $5}')
+  BOOT_AVAIL=$(df -h /boot | awk 'NR==2{print $4}')
+  if [ "$BOOT_PCT" -ge 85 ]; then
+    fail "disk.boot" "${BOOT_PCT}% used (${BOOT_AVAIL} free)"
+  elif [ "$BOOT_PCT" -ge 75 ]; then
+    warn "disk.boot" "${BOOT_PCT}% used (${BOOT_AVAIL} free)"
+  else
+    ok "disk.boot" "${BOOT_PCT}% used (${BOOT_AVAIL} free)"
+  fi
+fi
+
+# 6. ~/.cache size
+CACHE_KB=$(du -sk ~/.cache 2>/dev/null | awk '{print $1}')
+CACHE_H=$(du -sh ~/.cache 2>/dev/null | awk '{print $1}')
+if [ -n "${CACHE_KB:-}" ] && [ "$CACHE_KB" -ge 15728640 ]; then
+  warn "disk.cache" "~/.cache is ${CACHE_H} (consider: mise cache clear)"
+else
+  ok "disk.cache" "~/.cache is ${CACHE_H:-0}"
+fi
+
+# 7. t3code.service & cgroup limits
+if systemctl --user list-unit-files t3code.service >/dev/null 2>&1; then
+  T3_STATE=$(systemctl --user is-active t3code.service 2>/dev/null || echo "inactive")
+  T3_MAX=$(systemctl --user show t3code.service -p MemoryMax --value 2>/dev/null || echo "infinity")
+  T3_HIGH=$(systemctl --user show t3code.service -p MemoryHigh --value 2>/dev/null || echo "infinity")
+  if [ "$T3_STATE" != "active" ]; then
+    warn "t3code.service" "state=$T3_STATE"
+  elif [ "$T3_MAX" = "infinity" ] && [ "$T3_HIGH" = "infinity" ]; then
+    warn "t3code.service" "active, but no MemoryHigh/MemoryMax limit set"
+  else
+    ok "t3code.service" "active (MemoryHigh=$T3_HIGH, MemoryMax=$T3_MAX)"
+  fi
+fi
+
+# 8. Sleep targets & LUKS2 panic safety
+SLEEP_STATES=$(systemctl is-enabled sleep.target suspend.target hibernate.target hybrid-sleep.target 2>/dev/null || true)
+UNMASKED=$(printf "%s\n" "$SLEEP_STATES" | grep -vc '^masked$' || true)
+if [ "$UNMASKED" -eq 0 ] && [ -n "$SLEEP_STATES" ]; then
+  ok "sleep.targets" "all masked"
+else
+  warn "sleep.targets" "not all masked (laptop may suspend unexpectedly)"
+fi
+
+HAS_LUKS=$(lsblk -no FSTYPE 2>/dev/null | grep -qi "crypto_LUKS" && echo 1 || echo 0)
+PANIC_VAL=$(sysctl -n kernel.panic 2>/dev/null || echo 0)
+if [ "$HAS_LUKS" = "1" ] && [ "$PANIC_VAL" != "0" ]; then
+  fail "luks.reboot" "LUKS2 root with kernel.panic=$PANIC_VAL (auto-reboot will hang at passphrase)"
+else
+  ok "luks.safety" "luks=$HAS_LUKS kernel.panic=$PANIC_VAL"
+fi
+
+# 9. Core tools
+MISSING=""
+for tool in git gh rg fd jq sqlite3 ffmpeg magick node pnpm uv chromium playwright-cli Xvnc openbox xdotool agent-display claude codex t3; do
+  if ! command -v "$tool" >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/$tool" ]; then
+    MISSING="${MISSING}${tool} "
+  fi
+done
+if [ -z "$MISSING" ]; then
+  ok "toolchain" "all core agent & GUI tools installed"
+else
+  warn "toolchain" "missing: ${MISSING}"
+fi
+
+# 10. Tailscale & KeyExpiry (180-day trap)
+if command -v tailscale >/dev/null 2>&1; then
+  TS_JSON=$(tailscale status --json 2>/dev/null || true)
+  if [ -n "$TS_JSON" ] && command -v jq >/dev/null 2>&1; then
+    TS_STATE=$(printf "%s" "$TS_JSON" | jq -r '.BackendState // "unknown"')
+    TS_EXP=$(printf "%s" "$TS_JSON" | jq -r '.Self.KeyExpiry // "null"')
+    TS_IP=$(printf "%s" "$TS_JSON" | jq -r '.Self.TailscaleIPs[0] // "none"')
+    [ "$SHARE" = "1" ] && TS_IP="<redacted-ip>"
+    if [ "$TS_STATE" != "Running" ]; then
+      fail "tailscale" "state=$TS_STATE"
+    elif [ "$TS_EXP" != "null" ] && [ -n "$TS_EXP" ]; then
+      warn "tailscale" "Running ($TS_IP), KeyExpiry=$TS_EXP (disable key expiry in Tailscale admin)"
+    else
+      ok "tailscale" "Running ($TS_IP), key expiry disabled"
+    fi
+  else
+    warn "tailscale" "installed but unable to read status JSON"
+  fi
+fi
+
+# 11. Docker services (service role or active containers)
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  CONTAINERS=$(docker ps --format '{{.Names}}({{.Status}})' 2>/dev/null | paste -sd ', ' - || true)
+  if [ -n "$CONTAINERS" ]; then
+    ok "docker" "$CONTAINERS"
+  elif [ "$ROLE" = "service" ]; then
+    warn "docker" "no running containers on service node"
+  fi
+fi
+
+printf "  Summary: %d OK, %d WARN, %d FAIL\n\n" "$OK" "$WARN" "$FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+
+  if [ -n "$target_host" ]; then
+    ssh -o ConnectTimeout=8 -o BatchMode=yes "$target_host" bash -s -- "$target_role" "$share_flag" <<< "$probe_script"
+  else
+    bash -s -- "$target_role" "$share_flag" <<< "$probe_script"
+  fi
+}
+
+STATUS=0
+if [ "$RUN_ALL" -eq 1 ]; then
+  FLEET_FILE="$REPO_ROOT/fleet.env"
+  if [ ! -f "$FLEET_FILE" ]; then
+    echo "Missing $FLEET_FILE (copy fleet.example.env to fleet.env first)." >&2
+    exit 1
+  fi
+  # shellcheck disable=SC1090
+  source "$FLEET_FILE"
+  for entry in ${DOS_FLEET:-}; do
+    h="${entry%%:*}"
+    r="${entry#*:}"
+    [ "$r" = "$h" ] && r="auto"
+    run_probe "$h" "$r" "$SHARE" || STATUS=1
+  done
+else
+  run_probe "$HOST" "$ROLE" "$SHARE" || STATUS=1
+fi
+
+exit "$STATUS"
