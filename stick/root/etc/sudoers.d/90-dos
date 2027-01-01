@@ -1,0 +1,2 @@
+# Dedicated DOS agent box: passwordless sudo for wheel group
+%wheel ALL=(ALL:ALL) NOPASSWD: ALL

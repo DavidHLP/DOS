@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+# Automatic disk & cache reclaimer for unattended 24/7 DOS nodes.
+set -euo pipefail
+
+log() { logger -t dos-janitor "$*"; }
+
+# 1. Trim systemd journal to 512M max
+journalctl --vacuum-size=512M >/dev/null 2>&1 || true
+
+# 2. Keep pacman package cache lean (keep latest 2 versions)
+if command -v paccache >/dev/null 2>&1; then
+  paccache -rk2 >/dev/null 2>&1 || true
+fi
+
+# 3. Clean stale Chrome profile dirs in /tmp older than 24h
+find /tmp -maxdepth 1 -type d -name 'dos-chrome-*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+
+# 4. If /home free space drops below 20 GiB, clear regenerable mise/uv/pip/pnpm download caches
+HOME_AVAIL_KB=$(df -Pk /home 2>/dev/null | awk 'NR==2{print $4}')
+if [ -n "${HOME_AVAIL_KB:-}" ] && [ "$HOME_AVAIL_KB" -lt 20971520 ]; then
+  log "/home free space low (${HOME_AVAIL_KB} KB); trimming regenerable user caches"
+  for uhome in /home/*; do
+    [ -d "$uhome/.cache" ] || continue
+    rm -rf "$uhome/.cache/mise" "$uhome/.cache/pip" "$uhome/.cache/uv/archive-v0" 2>/dev/null || true
+  done
+fi
+
+# 5. If /boot exceeds 80%, run Snapper cleanup + Limine sync
+if mountpoint -q /boot 2>/dev/null; then
+  BOOT_PCT=$(df -P /boot | awk 'NR==2{gsub("%","",$5); print $5}')
+  if [ "${BOOT_PCT:-0}" -ge 80 ] && command -v snapper >/dev/null 2>&1; then
+    log "/boot at ${BOOT_PCT}%; triggering snapper number cleanup"
+    snapper cleanup number >/dev/null 2>&1 || true
+    command -v limine-snapper-sync >/dev/null 2>&1 && limine-snapper-sync >/dev/null 2>&1 || true
+  fi
+fi

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+# Boot-time kernel crash (pstore) and unbound network driver detector.
+set -euo pipefail
+
+ALERT="/run/dos-kernel-alert"
+rm -f "$ALERT"
+
+if [ -d /sys/fs/pstore ] && [ -n "$(ls -A /sys/fs/pstore 2>/dev/null || true)" ]; then
+  echo "Previous kernel crash dump detected in /sys/fs/pstore (kernel $(uname -r))." >> "$ALERT"
+fi
+
+if [ -d /var/lib/systemd/pstore ] && [ -n "$(find /var/lib/systemd/pstore -type f -mtime -3 2>/dev/null || true)" ]; then
+  echo "Recent crash logs in /var/lib/systemd/pstore (kernel $(uname -r))." >> "$ALERT"
+fi
+
+# Detect PCI network controllers with no bound kernel driver
+for dev in /sys/bus/pci/devices/*; do
+  [ -r "$dev/class" ] || continue
+  cls=$(cat "$dev/class" 2>/dev/null || true)
+  case "$cls" in
+    0x0200*|0x0280*)
+      if [ ! -e "$dev/driver" ]; then
+        echo "Unbound network controller $(basename "$dev") (class $cls) has no kernel driver." >> "$ALERT"
+      fi
+      ;;
+  esac
+done
+
+if [ -s "$ALERT" ]; then
+  logger -t dos-kernel-check -f "$ALERT"
+fi

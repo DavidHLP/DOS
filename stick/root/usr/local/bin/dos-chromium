@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+# Per-space isolated Chromium/Chrome wrapper for parallel agents.
+set -euo pipefail
+
+BIN=""
+for candidate in google-chrome-stable google-chrome chromium chromium-browser; do
+  if command -v "$candidate" >/dev/null 2>&1; then
+    BIN=$(command -v "$candidate")
+    break
+  fi
+done
+if [ -z "$BIN" ]; then
+  echo "dos-chromium: no Chromium/Chrome binary found" >&2
+  exit 127
+fi
+
+DISP_TAG="${DISPLAY:-headless}"
+DISP_TAG="${DISP_TAG//[^A-Za-z0-9_.-]/_}"
+PROFILE_DIR="${DOS_CHROME_PROFILE_DIR:-/tmp/dos-chrome-${USER:-agent}-${DISP_TAG}}"
+mkdir -p "$PROFILE_DIR"
+
+HAS_USER_DATA=0
+for arg in "$@"; do
+  case "$arg" in
+    --user-data-dir|--user-data-dir=*) HAS_USER_DATA=1 ;;
+  esac
+done
+
+ARGS=(
+  --force-dark-mode
+  --ozone-platform=x11
+  --password-store=basic
+  --no-first-run
+  --no-default-browser-check
+  --disable-dev-shm-usage
+  --disable-background-networking
+)
+[ "$HAS_USER_DATA" -eq 0 ] && ARGS+=("--user-data-dir=$PROFILE_DIR")
+
+exec "$BIN" "${ARGS[@]}" "$@"

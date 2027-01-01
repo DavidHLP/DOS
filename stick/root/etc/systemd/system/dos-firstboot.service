@@ -1,0 +1,15 @@
+[Unit]
+Description=DOS idempotent first-boot provisioning
+After=network-online.target local-fs.target
+Wants=network-online.target
+ConditionPathExists=!/var/lib/dos/done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dos-firstboot
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=1800
+
+[Install]
+WantedBy=multi-user.target

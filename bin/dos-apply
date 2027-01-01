@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+# Idempotent DOS deployer: converts an Omarchy/Arch/Linux host into a full Dedicated DOS Agent OS node.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-ROLE="base"
+ROLE="dev"
 HOST=""
 RUN_ALL=0
 SKIP_SYSTEM=0
 SKIP_USER=0
+DEDICATED=0
 DISABLE_NVIDIA=0
 CLEAR_MISE_CACHE=0
 INSTALL_SSH_ROUTE=0
@@ -22,13 +24,15 @@ Usage:
   dos-apply [options]
 
 Options:
-  --role <role>        base | service | dev | vps (default: base)
-  --host <ssh-alias>   Run on a remote SSH host (copies repo to temp dir and runs there)
+  --role <role>        base | service | dev | vps (default: dev)
+  --host <ssh-alias>   Run on a remote SSH host (copies repo payload and runs there)
   --all                Run across every host:role entry in fleet.env (DOS_FLEET)
+  --dedicated          Enable full dedicated mode: passwordless sudo, kernel.panic=10,
+                       hardware watchdog, nftables firewall, mask human desktop bloat
   --skip-system        Skip sudo system-level changes (only apply user-level configs)
   --skip-user          Skip user-level changes
-  --disable-nvidia     Persistently blacklist NVIDIA & enable PCIe D3cold power-down (Omarchy/Arch)
-  --install-ssh-route  Install profiles/net-cn/ssh-route to ~/.ssh/ssh-route (control workstation)
+  --disable-nvidia     Persistently blacklist NVIDIA & enable PCIe D3cold power-down
+  --install-ssh-route  Install profiles/net-cn/ssh-route to ~/.ssh/ssh-route
   --clear-mise-cache   Run `mise cache clear`
   --dry-run            Show actions without making changes
   -h, --help           Show this help
@@ -37,9 +41,10 @@ USAGE
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --role) ROLE="${2:-base}"; shift 2 ;;
+    --role) ROLE="${2:-dev}"; shift 2 ;;
     --host) HOST="${2:-}"; shift 2 ;;
     --all) RUN_ALL=1; shift ;;
+    --dedicated) DEDICATED=1; shift ;;
     --skip-system) SKIP_SYSTEM=1; shift ;;
     --skip-user) SKIP_USER=1; shift ;;
     --disable-nvidia) DISABLE_NVIDIA=1; shift ;;
@@ -75,6 +80,7 @@ if [ "$RUN_ALL" -eq 1 ]; then
       r="$ROLE"
     fi
     args=(--host "$h" --role "$r")
+    [ "$DEDICATED" -eq 1 ] && args+=(--dedicated)
     [ "$SKIP_SYSTEM" -eq 1 ] && args+=(--skip-system)
     [ "$SKIP_USER" -eq 1 ] && args+=(--skip-user)
     [ "$DISABLE_NVIDIA" -eq 1 ] && args+=(--disable-nvidia)
@@ -89,6 +95,7 @@ fi
 # Remote execution wrapper
 if [ -n "$HOST" ]; then
   REMOTE_ARGS=(--role "$ROLE")
+  [ "$DEDICATED" -eq 1 ] && REMOTE_ARGS+=(--dedicated)
   [ "$SKIP_SYSTEM" -eq 1 ] && REMOTE_ARGS+=(--skip-system)
   [ "$SKIP_USER" -eq 1 ] && REMOTE_ARGS+=(--skip-user)
   [ "$DISABLE_NVIDIA" -eq 1 ] && REMOTE_ARGS+=(--disable-nvidia)
@@ -97,7 +104,7 @@ if [ -n "$HOST" ]; then
 
   REMOTE_TMP=$(ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" 'mktemp -d /tmp/dos-apply.XXXXXX')
   trap 'ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" "rm -rf \"$REMOTE_TMP\"" 2>/dev/null || true' EXIT
-  tar -C "$REPO_ROOT" -cf - bin profiles | ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" "tar -C '$REMOTE_TMP' -xf -"
+  tar -C "$REPO_ROOT" -cf - VERSION bin profiles stick/root | ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" "tar -C '$REMOTE_TMP' -xf -"
   ssh -o ConnectTimeout=8 -o BatchMode=yes "$HOST" "bash '$REMOTE_TMP/bin/dos-apply' ${REMOTE_ARGS[*]}"
   exit $?
 fi
@@ -114,18 +121,15 @@ run() {
 apply_user() {
   log "Applying user-level configuration (role=$ROLE)..."
 
-  # 1. Install agent-display helper
   run mkdir -p "$HOME/.local/bin"
   run install -m 0755 "$REPO_ROOT/bin/agent-display" "$HOME/.local/bin/agent-display"
 
-  # 2. Optional: install multi-route ssh-route helper on control workstation
   if [ "$INSTALL_SSH_ROUTE" -eq 1 ]; then
     run mkdir -p "$HOME/.ssh"
     run chmod 0700 "$HOME/.ssh"
     run install -m 0755 "$REPO_ROOT/profiles/net-cn/ssh-route" "$HOME/.ssh/ssh-route"
   fi
 
-  # 3. Apply t3code.service cgroup memory limits (hot-applied without restarting t3code)
   local limits_src=""
   case "$ROLE" in
     service) limits_src="$REPO_ROOT/profiles/role-service/t3code-limits.conf" ;;
@@ -147,25 +151,70 @@ apply_user() {
     fi
   fi
 
-  # 4. Ensure pnpm is available via mise when mise is installed
+  # Enable dos-spaced if installed
+  if [ -f /etc/systemd/user/dos-spaced.service ]; then
+    run systemctl --user daemon-reload
+    run systemctl --user enable --now dos-spaced.service
+  fi
+
   if command -v mise >/dev/null 2>&1 && ! command -v pnpm >/dev/null 2>&1; then
     run mise use -g pnpm@latest
   fi
 
-  # 5. Optional mise cache cleanup
   if [ "$CLEAR_MISE_CACHE" -eq 1 ] && command -v mise >/dev/null 2>&1; then
     run mise cache clear
   fi
 }
 
 apply_system() {
-  log "Applying system-level configuration (role=$ROLE, disable_nvidia=$DISABLE_NVIDIA)..."
-  log "Note: CPU power profile (e.g. power-saver) and LUKS2 kernel.panic=0 are intentionally preserved."
+  log "Applying system-level DOS overlay (role=$ROLE, dedicated=$DEDICATED, disable_nvidia=$DISABLE_NVIDIA)..."
 
   local SUDO="sudo"
   [ "$(id -u)" -eq 0 ] && SUDO=""
+  local ROOT_SRC="$REPO_ROOT/stick/root"
 
-  # 1. Move /tmp off RAM tmpfs to Btrfs @tmp subvolume (when root is Btrfs)
+  # 1. Install DOS binaries, MCP server, agent-shell, and sbin daemons
+  run $SUDO mkdir -p /usr/local/bin /usr/local/sbin /usr/local/lib/dos /usr/local/share/dos /etc/dos /var/lib/dos
+  for f in dos dos-space dos-chromium dos-update-agents; do
+    run $SUDO install -m 0755 "$ROOT_SRC/usr/local/bin/$f" "/usr/local/bin/$f"
+  done
+  run $SUDO install -m 0755 "$REPO_ROOT/bin/dos-doctor" /usr/local/bin/dos-doctor
+  for f in desktop_mcp.py clock.py release; do
+    run $SUDO install -m 0755 "$ROOT_SRC/usr/local/lib/dos/$f" "/usr/local/lib/dos/$f"
+  done
+  run $SUDO install -m 0644 "$ROOT_SRC/usr/local/lib/dos/agent-shell.sh" /usr/local/lib/dos/agent-shell.sh
+  for f in dos-firstboot dos-kernel-check net-watchdog dos-janitor; do
+    run $SUDO install -m 0755 "$ROOT_SRC/usr/local/sbin/$f" "/usr/local/sbin/$f"
+  done
+  run $SUDO install -m 0644 "$ROOT_SRC/usr/local/share/dos/guide.txt" /usr/local/share/dos/guide.txt
+  run $SUDO install -m 0644 "$REPO_ROOT/VERSION" /etc/dos/version
+
+  # 2. Agent-first system configs (AGENTS.md, gitconfig, profile, hooks, tmux, GTK dark, limits, battery)
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/dos/AGENTS.md" /etc/dos/AGENTS.md
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/gitconfig" /etc/gitconfig
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/profile.d/90-dos-agent.sh" /etc/profile.d/90-dos-agent.sh
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/tmux.conf" /etc/tmux.conf
+  run $SUDO mkdir -p /etc/claude-code /etc/codex /etc/gtk-3.0 /etc/gtk-4.0 /etc/security/limits.d /etc/tmpfiles.d
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/claude-code/managed-settings.json" /etc/claude-code/managed-settings.json
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/codex/hooks.json" /etc/codex/hooks.json
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/gtk-3.0/settings.ini" /etc/gtk-3.0/settings.ini
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/gtk-4.0/settings.ini" /etc/gtk-4.0/settings.ini
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/security/limits.d/90-dos.conf" /etc/security/limits.d/90-dos.conf
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/tmpfiles.d/10-dos-tmp.conf" /etc/tmpfiles.d/10-dos-tmp.conf
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/tmpfiles.d/90-dos-battery.conf" /etc/tmpfiles.d/90-dos-battery.conf
+
+  # 3. Install user & system units for spaces, watchdog, janitor, kernel-check
+  run $SUDO mkdir -p /etc/systemd/user/dos-space-.slice.d /etc/systemd/user.conf.d /etc/systemd/logind.conf.d /etc/systemd/sleep.conf.d
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/systemd/user/dos-spaced.service" /etc/systemd/user/dos-spaced.service
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/systemd/user/dos-space-.slice.d/90-limit.conf" /etc/systemd/user/dos-space-.slice.d/90-limit.conf
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/systemd/user/dos-update-agents.service" /etc/systemd/user/dos-update-agents.service
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/systemd/user/dos-update-agents.timer" /etc/systemd/user/dos-update-agents.timer
+  run $SUDO install -m 0644 "$ROOT_SRC/etc/systemd/user.conf.d/90-dos.conf" /etc/systemd/user.conf.d/90-dos.conf
+  for u in dos-kernel-check.service net-watchdog.service net-watchdog.timer dos-janitor.service dos-janitor.timer; do
+    run $SUDO install -m 0644 "$ROOT_SRC/etc/systemd/system/$u" "/etc/systemd/system/$u"
+  done
+
+  # 4. Move /tmp off RAM tmpfs to Btrfs @tmp subvolume (when root is Btrfs)
   local root_fs
   root_fs=$(findmnt -no FSTYPE / 2>/dev/null || echo "")
   if [ "$root_fs" = "btrfs" ] && [ "$ROLE" != "vps" ]; then
@@ -190,33 +239,53 @@ apply_system() {
         ' _ "$root_uuid"
       fi
     fi
-    run $SUDO install -m 0644 "$REPO_ROOT/profiles/base/tmpfiles-tmp-clean.conf" /etc/tmpfiles.d/10-tmp-clean.conf
     run $SUDO systemctl unmask tmp.mount || true
-    run $SUDO systemctl daemon-reload
   fi
 
-  # 2. Disable sleep / suspend / hibernate (skip lid config on VPS)
+  # 5. Disable sleep / suspend / hibernate
   if [ "$ROLE" != "vps" ]; then
     run $SUDO systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
-    run $SUDO mkdir -p /etc/systemd/logind.conf.d
-    run $SUDO install -m 0644 "$REPO_ROOT/profiles/base/logind-no-sleep.conf" /etc/systemd/logind.conf.d/40-no-sleep.conf
+    run $SUDO install -m 0644 "$ROOT_SRC/etc/systemd/logind.conf.d/90-dos.conf" /etc/systemd/logind.conf.d/90-dos.conf
+    run $SUDO install -m 0644 "$ROOT_SRC/etc/systemd/sleep.conf.d/90-dos.conf" /etc/systemd/sleep.conf.d/90-dos.conf
   fi
 
-  # 3. Install isolated virtual display stack & core CLI packages
+  # 6. Install display stack & core CLI packages
   if command -v pacman >/dev/null 2>&1; then
-    run $SUDO pacman -S --needed --noconfirm tigervnc openbox xdotool
+    run $SUDO pacman -S --needed --noconfirm tigervnc openbox xdotool nftables
   elif command -v apt-get >/dev/null 2>&1; then
     run $SUDO apt-get update
-    run $SUDO apt-get install -y tigervnc-standalone-server openbox xdotool \
+    run $SUDO apt-get install -y tigervnc-standalone-server openbox xdotool nftables \
       ripgrep fd-find jq sqlite3 ffmpeg imagemagick
   fi
 
-  # 4. Tighten Snapper retention to keep /boot healthy
+  # 7. Tighten Snapper retention
   if [ -f /etc/snapper/configs/root ] && [ "$ROLE" != "vps" ]; then
     run $SUDO sed -i -E 's/^NUMBER_LIMIT=.*/NUMBER_LIMIT="3"/; s/^NUMBER_LIMIT_IMPORTANT=.*/NUMBER_LIMIT_IMPORTANT="3"/' /etc/snapper/configs/root
   fi
 
-  # 5. Optional: permanently disable NVIDIA discrete GPU & allow PCIe D3cold
+  # 8. Dedicated mode: passwordless sudo, kernel.panic=10, watchdog, firewall, mask human bloat
+  if [ "$DEDICATED" -eq 1 ]; then
+    local has_luks=0
+    lsblk -no FSTYPE 2>/dev/null | grep -qi "crypto_LUKS" && has_luks=1 || true
+    if [ "$has_luks" -eq 1 ]; then
+      log "WARNING: LUKS2 root detected! Installing dedicated sysctl/watchdog will auto-reboot on panic and stop at LUKS prompt unless unencrypted or TPM2-enrolled."
+    fi
+    run $SUDO install -m 0440 "$ROOT_SRC/etc/sudoers.d/90-dos" /etc/sudoers.d/90-dos
+    run $SUDO install -m 0644 "$ROOT_SRC/etc/sysctl.d/90-dos.conf" /etc/sysctl.d/90-dos.conf
+    run $SUDO mkdir -p /etc/systemd/system.conf.d
+    run $SUDO install -m 0644 "$ROOT_SRC/etc/systemd/system.conf.d/90-dos.conf" /etc/systemd/system.conf.d/90-dos.conf
+    run $SUDO install -m 0644 "$ROOT_SRC/etc/dos/firewall.nft" /etc/dos/firewall.nft
+    run $SUDO install -m 0644 "$ROOT_SRC/etc/systemd/system/dos-firewall.service" /etc/systemd/system/dos-firewall.service
+    run $SUDO install -m 0644 "$ROOT_SRC/etc/systemd/system/hw-watchdog-load.service" /etc/systemd/system/hw-watchdog-load.service
+    run $SUDO sysctl --system >/dev/null
+    for svc in cups.service cups.socket bluetooth.service ModemManager.service colord.service packagekit.service; do
+      run $SUDO systemctl disable --now "$svc" 2>/dev/null || true
+      run $SUDO systemctl mask "$svc" 2>/dev/null || true
+    done
+    run $SUDO systemctl enable --now dos-firewall.service hw-watchdog-load.service
+  fi
+
+  # 9. Optional: permanently disable NVIDIA discrete GPU & allow PCIe D3cold
   if [ "$DISABLE_NVIDIA" -eq 1 ]; then
     local nv_dir="$REPO_ROOT/profiles/role-dev/nvidia-d3cold"
     if [ -f /etc/modprobe.d/nvidia.conf ]; then
@@ -244,6 +313,9 @@ apply_system() {
       run $SUDO mkinitcpio -P
     fi
   fi
+
+  run $SUDO systemctl daemon-reload
+  run $SUDO systemctl enable --now dos-kernel-check.service net-watchdog.timer dos-janitor.timer
 }
 
 [ "$SKIP_USER" -eq 0 ] && apply_user

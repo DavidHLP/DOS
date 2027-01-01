@@ -1,0 +1,6 @@
+[Unit]
+Description=DOS automatic disk and cache janitor
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dos-janitor

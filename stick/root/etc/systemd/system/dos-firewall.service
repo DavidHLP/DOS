@@ -1,0 +1,14 @@
+[Unit]
+Description=DOS nftables firewall (LAN + Tailscale trusted, internet inbound dropped)
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/dos/firewall.nft
+ExecReload=/usr/sbin/nft -f /etc/dos/firewall.nft
+ExecStop=/usr/sbin/nft delete table inet dos_firewall
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+# Load hardware watchdog driver with 5-minute boot-loop circuit breaker.
+# If a buggy watchdog reboots the box within 5 min, watchdog-try remains on disk
+# and this unit refuses to load the driver again for 30 days.
+[Unit]
+Description=Load hardware watchdog driver (AMD sp5100_tco or Intel iTCO_wdt) safely
+ConditionPathExists=/var/lib/dos/done
+ConditionPathExists=!/dev/watchdog0
+
+[Service]
+ExecCondition=/bin/sh -c '[ -z "$(find /var/lib/dos -maxdepth 1 -name watchdog-try -mtime -30 2>/dev/null)" ]'
+ExecStartPre=/bin/sh -c 'mkdir -p /var/lib/dos && touch /var/lib/dos/watchdog-try && sync'
+ExecStart=/bin/sh -c 'modprobe sp5100_tco 2>/dev/null || modprobe iTCO_wdt 2>/dev/null || true; sleep 10; [ ! -e /dev/watchdog0 ] || sleep 290'
+ExecStop=/bin/rm -f /var/lib/dos/watchdog-try
+
+[Install]
+WantedBy=multi-user.target

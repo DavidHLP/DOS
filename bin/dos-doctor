@@ -219,7 +219,7 @@ if command -v tailscale >/dev/null 2>&1; then
   fi
 fi
 
-# 11. Resilient tunnels, VPN, and gateway units
+# 11. Resilient tunnels, VPN, gateway, and DOS dedicated daemons
 NET_ACTIVE=""
 for svc in frpc frpc-aliyun myworkflow-vpn-client magpie; do
   if systemctl --user is-active "${svc}.service" >/dev/null 2>&1; then
@@ -230,6 +230,22 @@ for svc in frpc frpc-aliyun myworkflow-vpn-client magpie; do
 done
 if [ -n "$NET_ACTIVE" ]; then
   ok "net.services" "${NET_ACTIVE% }"
+fi
+
+if [ -x /usr/local/bin/dos-space ] || [ -f /etc/dos/AGENTS.md ]; then
+  DOS_UNITS=""
+  for u in dos-firewall.service net-watchdog.timer dos-janitor.timer; do
+    systemctl is-active "$u" >/dev/null 2>&1 && DOS_UNITS="${DOS_UNITS}${u} "
+  done
+  systemctl --user is-active dos-spaced.service >/dev/null 2>&1 && DOS_UNITS="${DOS_UNITS}dos-spaced(user) "
+  if [ -n "$DOS_UNITS" ]; then
+    ok "dos.runtime" "${DOS_UNITS% }"
+  else
+    warn "dos.runtime" "DOS overlay installed but runtime timers/daemons not active"
+  fi
+  if [ -s /run/dos-kernel-alert ]; then
+    warn "kernel.alert" "$(head -n 1 /run/dos-kernel-alert)"
+  fi
 fi
 
 # 12. Docker services (service role or active containers)

@@ -1,3 +1,9 @@
+# Build & VM caches
+stick/.cache/
+tests/.cache/
+*.iso
+*.qcow2
+
 # Local private fleet inventory and overrides
 fleet.env
 *.local

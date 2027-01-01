@@ -1,33 +1,54 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "=== [1/5] Shell & Python syntax checks ==="
-bash -n bin/agent-display bin/dos-doctor bin/dos-apply \
+echo "=== [1/6] Shell & Python syntax checks ==="
+bash -n \
+  bin/agent-display bin/dos-doctor bin/dos-apply \
+  stick/build.sh stick/install-baremetal.sh stick/flash.sh stick/find.sh stick/wait.sh stick/secret.sh stick/desktop.sh stick/github.sh \
+  stick/root/usr/local/bin/dos stick/root/usr/local/bin/dos-chromium stick/root/usr/local/bin/dos-update-agents \
+  stick/root/usr/local/lib/dos/agent-shell.sh stick/root/usr/local/lib/dos/release \
+  stick/root/usr/local/sbin/dos-firstboot stick/root/usr/local/sbin/dos-kernel-check stick/root/usr/local/sbin/net-watchdog stick/root/usr/local/sbin/dos-janitor \
+  stick/root/etc/profile.d/90-dos-agent.sh \
   profiles/role-dev/nvidia-d3cold/zz-disable-nvidia.conf \
-  tests/check-no-secrets.sh tests/run-tests.sh
-python3 -B -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' profiles/net-cn/ssh-route
+  tests/check-no-secrets.sh tests/run-tests.sh tests/vm-install.sh
+
+python3 -B -c '
+import ast, sys
+for p in sys.argv[1:]:
+    ast.parse(open(p, encoding="utf-8").read(), filename=p)
+' \
+  profiles/net-cn/ssh-route \
+  stick/root/usr/local/bin/dos-space \
+  stick/root/usr/local/lib/dos/desktop_mcp.py \
+  stick/root/usr/local/lib/dos/clock.py
 echo "OK: syntax checks passed."
 
-echo "=== [2/5] Secret & PII leak guard ==="
+echo "=== [2/6] Secret & PII leak guard ==="
 ./tests/check-no-secrets.sh
 
-echo "=== [3/5] dos-apply --dry-run matrix ==="
+echo "=== [3/6] Python unittest suite (dos-space, desktop_mcp, agent-shell, overlay) ==="
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+echo "=== [4/6] dos-apply & stick/build.sh dry-run matrix ==="
 ./bin/dos-apply --role base --dry-run >/dev/null
 ./bin/dos-apply --role service --skip-system --dry-run >/dev/null
-./bin/dos-apply --role dev --disable-nvidia --install-ssh-route --clear-mise-cache --dry-run >/dev/null
+./bin/dos-apply --role dev --dedicated --disable-nvidia --install-ssh-route --clear-mise-cache --dry-run >/dev/null
 ./bin/dos-apply --role vps --dry-run >/dev/null
-echo "OK: all dos-apply --dry-run roles passed."
+DRY_RUN=1 ./stick/build.sh >/dev/null
+echo "OK: all dry-run matrices passed."
 
-echo "=== [4/5] dos-doctor --share redaction check ==="
+echo "=== [5/6] dos-doctor --share redaction check ==="
 DOC_OUT=$(./bin/dos-doctor --share || true)
 printf "%s\n" "$DOC_OUT" | grep -q "<redacted-host>"
 echo "OK: dos-doctor --share redacted host label."
 
-echo "=== [5/5] agent-display CLI usage check ==="
+echo "=== [6/6] agent-display CLI check ==="
 ./bin/agent-display list >/dev/null
 if ./bin/agent-display invalid-cmd >/dev/null 2>&1; then
   echo "FAIL: agent-display accepted invalid command" >&2

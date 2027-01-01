@@ -1,0 +1,8 @@
+[Unit]
+Description=DOS background agent CLI updater
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/dos-update-agents
+Nice=15
+IOSchedulingClass=idle

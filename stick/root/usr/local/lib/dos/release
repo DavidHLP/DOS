@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+# Print DOS release string from /var/lib/dos/history.jsonl or /etc/dos/version.
+set -euo pipefail
+
+HISTORY="/var/lib/dos/history.jsonl"
+if [ -r "$HISTORY" ]; then
+  line=$(tail -n 1 "$HISTORY")
+  ver=$(printf "%s" "$line" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
+  stage=$(printf "%s" "$line" | sed -n 's/.*"stage":"\([^"]*\)".*/\1/p')
+  commit=$(printf "%s" "$line" | sed -n 's/.*"commit":"\([^"]*\)".*/\1/p')
+  short="${commit:0:7}"
+  printf "%s %s (%s)\n" "${stage:-alpha}" "${ver:-unknown}" "${short:-local}"
+elif [ -r /etc/dos/version ]; then
+  tr '\n' ' ' < /etc/dos/version
+  printf "\n"
+else
+  echo "DOS (unregistered)"
+fi

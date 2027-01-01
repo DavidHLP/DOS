@@ -1,0 +1,10 @@
+[Unit]
+Description=DOS boot-time kernel crash (pstore) and unbound NIC driver check
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dos-kernel-check
+
+[Install]
+WantedBy=multi-user.target

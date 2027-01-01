@@ -1,0 +1,10 @@
+[Unit]
+Description=Update DOS agent CLIs daily at 04:30
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

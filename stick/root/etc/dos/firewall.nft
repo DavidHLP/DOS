@@ -1,0 +1,47 @@
+#!/usr/sbin/nft -f
+# DOS nftables firewall: trust loopback, LAN, and Tailscale; drop unsolicited internet inbound.
+# Uses an inet table separate from Docker's iptables/nft chains so container networking keeps working.
+
+table inet dos_firewall
+delete table inet dos_firewall
+
+table inet dos_firewall {
+  set public_tcp {
+    type inet_service
+    elements = { 22 }
+  }
+
+  chain input {
+    type filter hook input priority filter; policy drop;
+
+    # Loopback and established connections
+    iifname "lo" accept
+    ct state established,related accept
+    ct state invalid drop
+
+    # ICMP / ICMPv6 essentials (ping, PMTU, neighbor discovery)
+    ip protocol icmp icmp type { echo-request, echo-reply, destination-unreachable, time-exceeded } accept
+    ip6 nexthdr icmpv6 icmpv6 type { echo-request, echo-reply, destination-unreachable, packet-too-big, time-exceeded, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+
+    # Tailscale mesh interface: full trust for fleet agents & VNC/dev servers
+    iifname "tailscale0" accept
+
+    # Private LAN (RFC1918 + link-local + CGNAT): allow dev servers, mDNS, SSH
+    ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } accept
+    ip6 saddr { fe80::/10, fc00::/7 } accept
+
+    # Docker / Podman bridge traffic
+    iifname { "docker0", "br-*", "podman*" } accept
+
+    # Explicitly permitted public TCP ports (default: SSH only, key-auth enforced by sshd)
+    tcp dport @public_tcp accept
+  }
+
+  chain forward {
+    type filter hook forward priority filter; policy accept;
+  }
+
+  chain output {
+    type filter hook output priority filter; policy accept;
+  }
+}

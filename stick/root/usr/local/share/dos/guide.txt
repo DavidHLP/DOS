@@ -1,0 +1,25 @@
+=== catches ===
+1. /tmp on tmpfs: DOS mounts Btrfs @tmp on disk. Never mask tmp.mount when /etc/fstab mounts /tmp.
+2. NVIDIA Turing Mobile WPR2 bug: If nvidia-smi fails while PCI is D0 active, apply nvidia-d3cold profile to power down PCIe root port 0000:00:01.1 to D3cold.
+3. /boot > 75%: Run `sudo snapper cleanup number && sudo limine-snapper-sync`.
+4. Tailscale 180-day key expiry: Run `tailscale status --json | jq -r .Self.KeyExpiry`; disable expiry in Tailscale admin console.
+5. Watchdog boot loop: hw-watchdog-load.service auto-disables for 30 days if the box reboots within 5 minutes of loading.
+
+=== screens ===
+- Shells start headless (DISPLAY unset).
+- Call desktop MCP `screen_info` to allocate a private Xvnc + OpenBox workspace (:100..:139) inside dos-space-N.slice (MemoryMax=6G, MemorySwapMax=1G).
+- Launch browsers via `dos-chromium` for automatic per-display isolated profiles + dark mode.
+- Inspect spaces with `dos space list` or release with `dos space release <slot|key|all>`.
+
+=== storage ===
+- Dedicated DOS bare-metal layout uses unencrypted Btrfs subvolumes: @ (/), @home (/home), @tmp (/tmp), @log (/var/log), @pkg (/var/cache/pacman/pkg), @t3 (/var/lib/t3).
+- All subvolumes mount with `noatime,compress=zstd:1,ssd,space_cache=v2`.
+- Use `dos worktree <branch>` or `cp --reflink=auto` for instant zero-copy dependency clones.
+
+=== network ===
+- nftables (/etc/dos/firewall.nft) trusts loopback, LAN, Tailscale, and Docker bridges; unsolicited public inbound is dropped except TCP 22 (key-only SSH).
+- net-watchdog runs every 2 minutes to self-heal network, Tailscale, FRP tunnels, and headless VPN without rebooting.
+- Control workstation uses `profiles/net-cn/ssh-route` for automatic Tailscale -> STCP -> FRP relay failover.
+
+=== worktree ===
+- Run `dos worktree <branch> [dir]` inside any git repository to create a new worktree and automatically CoW reflink-clone `node_modules` and `.venv` in <1s.

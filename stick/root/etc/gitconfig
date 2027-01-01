@@ -1,0 +1,28 @@
+# System-wide agent-optimized Git defaults
+[core]
+  pager = cat
+  untrackedCache = true
+  fsmonitor = true
+  preloadIndex = true
+  autocrlf = false
+
+[feature]
+  manyFiles = true
+
+[fetch]
+  parallel = 8
+  prune = true
+
+[checkout]
+  workers = 0
+
+[rerere]
+  enabled = true
+
+[advice]
+  detachedHead = false
+  statusHints = false
+  pushUpdateRejected = false
+
+[init]
+  defaultBranch = main

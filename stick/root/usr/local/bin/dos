@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+# Unified on-box CLI for DOS agents and operators.
+set -euo pipefail
+
+GUIDE_FILE="/usr/local/share/dos/guide.txt"
+HISTORY_FILE="/var/lib/dos/history.jsonl"
+KERNEL_ALERT="/run/dos-kernel-alert"
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  dos info                     Show DOS release, kernel, hardware, and role
+  dos telemetry [--json]       Print CPU, PSI, RAM, disk, and thermal telemetry
+  dos space <args...>          Manage per-session isolated X11 screens (dos-space)
+  dos worktree <branch> [dir]  Create git worktree + instant Btrfs CoW dep hydration
+  dos doctor [args...]         Run local DOS healthcheck
+  dos guide [topic]            Show machine-readable guide (catches|screens|storage|network|worktree)
+  dos history                  Print /var/lib/dos/history.jsonl
+  dos update --notice          Fast session-start alert/update check
+USAGE
+}
+
+cmd_info() {
+  local rel="unknown"
+  [ -x /usr/local/lib/dos/release ] && rel=$(/usr/local/lib/dos/release)
+  local os_name
+  os_name=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-$NAME}" || uname -s)
+  local role="dedicated"
+  [ -r /etc/dos/settings ] && role=$(awk -F= '/^DOS_ROLE=/{print $2; exit}' /etc/dos/settings || echo "dedicated")
+  printf "DOS: %s\n" "$rel"
+  printf "OS: %s | Kernel: %s | Role: %s\n" "$os_name" "$(uname -r)" "$role"
+  printf "CPUs: %s | RAM: %s | Uptime: %s\n" \
+    "$(nproc)" \
+    "$(free -h | awk '/^Mem:/{print $2 " total, " $7 " avail"}')" \
+    "$(uptime -p 2>/dev/null || uptime)"
+}
+
+cmd_telemetry() {
+  python3 -c '
+import json, sys
+sys.path.insert(0, "/usr/local/lib/dos")
+import desktop_mcp
+print(json.dumps(desktop_mcp.collect_telemetry()))
+'
+}
+
+cmd_worktree() {
+  local branch="${1:-}"
+  if [ -z "$branch" ]; then
+    echo "Usage: dos worktree <branch> [target-dir]" >&2
+    return 2
+  fi
+  local root
+  root=$(git rev-parse --show-toplevel)
+  local base_name
+  base_name=$(basename "$root")
+  local safe_branch="${branch//\//-}"
+  local target="${2:-$(dirname "$root")/${base_name}-${safe_branch}}"
+
+  if git show-ref --verify --quiet "refs/heads/$branch"; then
+    git worktree add "$target" "$branch"
+  else
+    git worktree add -b "$branch" "$target"
+  fi
+
+  # Instant Btrfs CoW hydration of heavy dependency trees when on same filesystem
+  for dep in node_modules .venv; do
+    if [ -d "$root/$dep" ] && [ ! -e "$target/$dep" ]; then
+      if cp -a --reflink=always "$root/$dep" "$target/$dep" 2>/dev/null; then
+        echo "dos worktree: CoW reflink-cloned $dep -> $target/$dep"
+      fi
+    fi
+  done
+  echo "$target"
+}
+
+cmd_guide() {
+  local topic="${1:-}"
+  if [ ! -r "$GUIDE_FILE" ]; then
+    echo "Guide file not found at $GUIDE_FILE" >&2
+    return 1
+  fi
+  if [ -z "$topic" ]; then
+    grep '^=== ' "$GUIDE_FILE" | sed 's/^=== //; s/ ===$//'
+    return 0
+  fi
+  awk -v t="=== $topic ===" '
+    $0 == t { show=1; next }
+    show && /^=== / { exit }
+    show { print }
+  ' "$GUIDE_FILE"
+}
+
+cmd_update_notice() {
+  if [ -s "$KERNEL_ALERT" ]; then
+    printf "[DOS KERNEL ALERT] %s\n" "$(head -n 3 "$KERNEL_ALERT" | tr '\n' ' ')"
+  fi
+  if [ -r /run/dos-update-available ]; then
+    printf "[DOS UPDATE] %s\n" "$(cat /run/dos-update-available)"
+  fi
+  exit 0
+}
+
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  info)      cmd_info "$@" ;;
+  telemetry) cmd_telemetry "$@" ;;
+  space)     exec /usr/local/bin/dos-space "$@" ;;
+  worktree)  cmd_worktree "$@" ;;
+  doctor)    exec /usr/local/bin/dos-doctor "$@" ;;
+  guide)     cmd_guide "$@" ;;
+  history)   [ -r "$HISTORY_FILE" ] && cat "$HISTORY_FILE" || echo "No history at $HISTORY_FILE" ;;
+  update)
+    if [ "${1:-}" = "--notice" ]; then
+      cmd_update_notice
+    else
+      exec /usr/local/bin/dos-update-agents "$@"
+    fi
+    ;;
+  -h|--help|"") usage ;;
+  *) echo "Unknown dos command: $cmd" >&2; usage >&2; exit 2 ;;
+esac

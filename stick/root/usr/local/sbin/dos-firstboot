@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+# Idempotent stamped first-boot orchestrator for bare-metal DOS nodes.
+set -euo pipefail
+
+STATE="/var/lib/dos"
+mkdir -p "$STATE"
+[ -r /etc/dos/settings ] && source /etc/dos/settings
+
+DOS_USER="${DOS_USER:-david}"
+DOS_ROLE="${DOS_ROLE:-dev}"
+
+step() {
+  local name="$1"; shift
+  local stamp="$STATE/step-${name}.done"
+  if [ -f "$stamp" ]; then
+    echo "[dos-firstboot] skip completed step: $name"
+    return 0
+  fi
+  echo "[dos-firstboot] running step: $name"
+  "$@"
+  date -u +"%Y-%m-%dT%H:%M:%SZ" > "$stamp"
+}
+
+step_clock() {
+  /usr/local/lib/dos/clock.py || true
+}
+
+step_disable_human_bloat() {
+  # Dedicated agent box: mask useless human desktop services
+  for svc in cups.service cups.socket bluetooth.service ModemManager.service colord.service packagekit.service; do
+    systemctl disable --now "$svc" 2>/dev/null || true
+    systemctl mask "$svc" 2>/dev/null || true
+  done
+  systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target 2>/dev/null || true
+}
+
+step_enable_core_services() {
+  systemctl daemon-reload
+  systemctl enable --now dos-firewall.service || true
+  systemctl enable --now dos-kernel-check.service || true
+  systemctl enable --now net-watchdog.timer || true
+  systemctl enable --now dos-janitor.timer || true
+  systemctl enable --now hw-watchdog-load.service || true
+  systemctl enable --now sshd.service || true
+  systemctl enable --now tailscaled.service || true
+  loginctl enable-linger "$DOS_USER" || true
+}
+
+step_tailscale() {
+  if [ -r /etc/dos/secrets/tailscale.authkey ]; then
+    local authkey
+    authkey=$(tr -d '\r\n' < /etc/dos/secrets/tailscale.authkey)
+    tailscale up --authkey="$authkey" --ssh=false --operator="$DOS_USER" || true
+    rm -f /etc/dos/secrets/tailscale.authkey
+  fi
+}
+
+step_user_stack() {
+  local uid
+  uid=$(id -u "$DOS_USER")
+  XDG_RUNTIME_DIR="/run/user/$uid" runuser -u "$DOS_USER" -- systemctl --user daemon-reload || true
+  XDG_RUNTIME_DIR="/run/user/$uid" runuser -u "$DOS_USER" -- systemctl --user enable --now dos-spaced.service || true
+  XDG_RUNTIME_DIR="/run/user/$uid" runuser -u "$DOS_USER" -- systemctl --user enable --now dos-update-agents.timer || true
+}
+
+step_history_stamp() {
+  local ver="0.2.0" stage="alpha" commit="local"
+  if [ -r /etc/dos/version ]; then
+    ver=$(sed -n '1p' /etc/dos/version)
+    stage=$(sed -n '2p' /etc/dos/version)
+  fi
+  [ -r /etc/dos/commit ] && commit=$(tr -d '\r\n' < /etc/dos/commit)
+  local now
+  now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  printf '{"time":"%s","kind":"install","version":"%s","stage":"%s","commit":"%s","role":"%s","by":"dos-firstboot"}\n' \
+    "$now" "$ver" "$stage" "$commit" "$DOS_ROLE" >> "$STATE/history.jsonl"
+}
+
+step clock step_clock
+step disable_human_bloat step_disable_human_bloat
+step enable_core_services step_enable_core_services
+step tailscale step_tailscale
+step user_stack step_user_stack
+step history_stamp step_history_stamp
+
+touch "$STATE/done"
+echo "[dos-firstboot] DOS node provisioning complete."
