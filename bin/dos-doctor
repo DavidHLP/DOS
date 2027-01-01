@@ -221,19 +221,7 @@ if command -v tailscale >/dev/null 2>&1; then
   fi
 fi
 
-# 11. Resilient tunnels, VPN, gateway, and DOS dedicated daemons
-NET_ACTIVE=""
-for svc in frpc frpc-aliyun myworkflow-vpn-client magpie; do
-  if systemctl --user is-active "${svc}.service" >/dev/null 2>&1; then
-    NET_ACTIVE="${NET_ACTIVE}${svc}(user) "
-  elif systemctl is-active "${svc}.service" >/dev/null 2>&1; then
-    NET_ACTIVE="${NET_ACTIVE}${svc}(sys) "
-  fi
-done
-if [ -n "$NET_ACTIVE" ]; then
-  ok "net.services" "${NET_ACTIVE% }"
-fi
-
+# 11. DOS dedicated runtime daemons
 if [ -x /usr/local/bin/dos-space ] || [ -f /etc/dos/AGENTS.md ]; then
   DOS_ACTIVE=""
   DOS_MISSING=""

@@ -28,11 +28,10 @@ for p in sys.argv[1:]:
     with open(p, encoding="utf-8") as fh:
         ast.parse(fh.read(), filename=p)
 ' \
-  profiles/net-cn/ssh-route \
   stick/root/usr/local/bin/dos-space \
   stick/root/usr/local/lib/dos/desktop_mcp.py \
   stick/root/usr/local/lib/dos/clock.py
-echo "OK: all ${#SHELL_FILES[@]} shell scripts + 4 Python modules passed syntax checks."
+echo "OK: all ${#SHELL_FILES[@]} shell scripts + 3 Python modules passed syntax checks."
 
 echo "=== [2/7] Secret & PII leak guard ==="
 ./tests/check-no-secrets.sh
@@ -59,10 +58,10 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py' -
 echo "=== [5/7] dos-apply & stick/build.sh dry-run matrix ==="
 ./bin/dos-apply --role base --dry-run >/dev/null
 ./bin/dos-apply --role service --skip-system --dry-run >/dev/null
-./bin/dos-apply --role dev --dedicated --disable-nvidia --install-ssh-route --clear-mise-cache --dry-run >/dev/null
+./bin/dos-apply --role dev --dedicated --disable-nvidia --clear-mise-cache --dry-run >/dev/null
 ./bin/dos-apply --role vps --dry-run >/dev/null
-REMOTE_DRY=$(./bin/dos-apply --host dummy-host --role dev --install-ssh-route --dry-run)
-printf "%s\n" "$REMOTE_DRY" | grep -q -- "--install-ssh-route"
+REMOTE_DRY=$(./bin/dos-apply --host dummy-host --role dev --dedicated --dry-run)
+printf "%s\n" "$REMOTE_DRY" | grep -q -- "--dedicated"
 DRY_RUN=1 ./stick/build.sh >/dev/null
 echo "OK: all dry-run matrices passed."
 

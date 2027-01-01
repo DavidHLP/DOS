@@ -11,12 +11,12 @@ chmod 700 "$DOS_HOME" "$SECRETS_DIR"
 
 NAME="${1:-}"
 if [ -z "$NAME" ]; then
-  echo "Usage: stick/secret.sh <wifi-pass|tailscale-authkey|frp-token>" >&2
+  echo "Usage: stick/secret.sh <wifi-pass|tailscale-authkey>" >&2
   exit 2
 fi
 
 case "$NAME" in
-  wifi-pass|tailscale-authkey|frp-token) ;;
+  wifi-pass|tailscale-authkey) ;;
   *) echo "Unsupported secret name: $NAME" >&2; exit 2 ;;
 esac
 

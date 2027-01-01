@@ -74,7 +74,7 @@
 
 ## 5. Tailscale 节点 180 天密钥过期导致远程失联
 
-- **现象**：节点运行满 180 天后从 Tailnet 掉线（所幸有双 FRP 备份仍可 SSH 救回）。
+- **现象**：节点运行满 180 天后从 Tailnet 掉线，远程失联。
 - **Check**：
   ```sh
   tailscale status --json | jq -r '.Self.KeyExpiry'

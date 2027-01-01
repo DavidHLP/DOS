@@ -4,7 +4,7 @@
 
 ## 工作流
 
-1. `stick/secret.sh`：交互式保存敏感凭据（Wi-Fi 密码、Tailscale Auth Key、FRP Token）到 `~/.config/dos/secrets/`（`0600`，永不入库）。
+1. `stick/secret.sh`：交互式保存敏感凭据（Wi-Fi 密码、Tailscale Auth Key）到 `~/.config/dos/secrets/`（`0600`，永不入库）。
 2. `stick/build.sh`：预生成新机器的 ED25519 SSH Host Key，使用 `archiso` 将 `stick/install-baremetal.sh`、`stick/root/` 全量 overlay 及你的配置打包成 `stick/.cache/dos-<version>-<commit>.iso`。
 3. `stick/flash.sh`：列出可移动 U 盘，二次确认后写入并做全盘 SHA-256 逐字节校验。
 4. 目标机器从 U 盘启动后，自动执行 `install-baremetal.sh`：

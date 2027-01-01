@@ -51,7 +51,6 @@ class TestDOSOverlay(unittest.TestCase):
             *sorted((ROOT_OVERLAY / "usr/local/bin").glob("*")),
             *sorted((ROOT_OVERLAY / "usr/local/sbin").glob("*")),
             *sorted((ROOT_OVERLAY / "usr/local/lib/dos").glob("*")),
-            REPO_ROOT / "profiles/net-cn/ssh-route",
         ]
         for p in script_paths:
             if not p.is_file():

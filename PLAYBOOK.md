@@ -37,6 +37,6 @@
 
 ## 严禁破坏远程连通性的红线
 
-- 不重启正在承载会话的 `sshd`、`tailscaled`、`frpc` 或 `systemd-logind`。
+- 不重启正在承载会话的 `sshd`、`tailscaled` 或 `systemd-logind`。
 - 调整 `t3code.service` 限额时通过 drop-in + `systemctl --user set-property --runtime` 热生效。
 - 任何文件、日志、commit 中严禁出现私钥、Token、密码或私有中继地址（提交前务必跑 `./tests/check-no-secrets.sh`）。

@@ -13,8 +13,7 @@
 - **彻底专用机（Dedicated-Only）**：裸机 U 盘安装默认无加密 Btrfs 多子卷（`@`、`@home`、`@tmp`、`@log`、`@pkg`、`@t3`），全免密 `sudo`，`kernel.panic=10` 崩溃自启，带 5 分钟熔断保护的硬件看门狗（`hw-watchdog-load.service`）。
 - **每会话独立虚拟屏幕 + cgroup 内存围栏**：`dos-spaced` 管理最多 40 个独立 `Xvnc + OpenBox` 空间（`:100..:139`），每个空间跑在独立 `dos-space-N.slice`（`MemoryMax=6G`、`MemorySwapMax=1G`），配合纯 Python stdlib 的 `desktop_mcp.py` 与 `agent-shell.sh` 自动将 `DISPLAY` 注入对应 Claude Code / Codex 会话。
 - **Btrfs CoW 极速 Worktree**：`dos worktree <branch>` 利用 Btrfs `cp --reflink=always` 亚秒级零空间复制 `node_modules` / `.venv`。
-- **24/7 自愈**：`net-watchdog` 每 2 分钟自愈网络、Tailscale、FRP 与无头 VPN（断网绝不重启）；`dos-janitor` 每 6 小时自动回收日志与缓存；`dos-kernel-check` 开机检测 pstore 崩溃与无驱动网卡；`90-dos-battery.conf` 限制 80% 充电防笔记本鼓包；支持闲置 NVIDIA 独显硬件 `D3cold` 断电降温。
-- **国内多路高可用网络**：内置 `profiles/net-cn/ssh-route`（Tailscale → STCP → FRP 公网兜底自动择路）与无头 VPN 模板。
+- **24/7 自愈与纯 Tailscale 组网**：只用 **Tailscale** 做远程加密内网，`net-watchdog` 每 2 分钟自愈网络与 Tailscale（断网绝不重启）；`dos-janitor` 每 6 小时自动回收日志与缓存；`dos-kernel-check` 开机检测 pstore 崩溃与无驱动网卡；`90-dos-battery.conf` 限制 80% 充电防笔记本鼓包；支持闲置 NVIDIA 独显硬件 `D3cold` 断电降温。
 
 ## 两种落地方式
 

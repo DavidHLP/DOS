@@ -1,5 +1,5 @@
 [Unit]
-Description=DOS network, Tailscale, FRP, and VPN self-healing watchdog
+Description=DOS network and Tailscale self-healing watchdog
 After=network.target
 
 [Service]

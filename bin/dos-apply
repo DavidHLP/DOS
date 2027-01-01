@@ -15,7 +15,6 @@ SKIP_USER=0
 DEDICATED=0
 DISABLE_NVIDIA=0
 CLEAR_MISE_CACHE=0
-INSTALL_SSH_ROUTE=0
 DRY_RUN=0
 
 usage() {
@@ -32,7 +31,6 @@ Options:
   --skip-system        Skip sudo system-level changes (only apply user-level configs)
   --skip-user          Skip user-level changes
   --disable-nvidia     Persistently blacklist NVIDIA & enable PCIe D3cold power-down
-  --install-ssh-route  Install profiles/net-cn/ssh-route to ~/.ssh/ssh-route
   --clear-mise-cache   Run `mise cache clear`
   --dry-run            Show actions without making changes (zero remote side effects)
   -h, --help           Show this help
@@ -48,7 +46,6 @@ while [ "$#" -gt 0 ]; do
     --skip-system) SKIP_SYSTEM=1; shift ;;
     --skip-user) SKIP_USER=1; shift ;;
     --disable-nvidia) DISABLE_NVIDIA=1; shift ;;
-    --install-ssh-route) INSTALL_SSH_ROUTE=1; shift ;;
     --clear-mise-cache) CLEAR_MISE_CACHE=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -84,7 +81,6 @@ if [ "$RUN_ALL" -eq 1 ]; then
     [ "$SKIP_SYSTEM" -eq 1 ] && args+=(--skip-system)
     [ "$SKIP_USER" -eq 1 ] && args+=(--skip-user)
     [ "$DISABLE_NVIDIA" -eq 1 ] && args+=(--disable-nvidia)
-    [ "$INSTALL_SSH_ROUTE" -eq 1 ] && args+=(--install-ssh-route)
     [ "$CLEAR_MISE_CACHE" -eq 1 ] && args+=(--clear-mise-cache)
     [ "$DRY_RUN" -eq 1 ] && args+=(--dry-run)
     printf "=== dos-apply: %s (role=%s) ===\n" "$h" "$r"
@@ -100,7 +96,6 @@ if [ -n "$HOST" ]; then
   [ "$SKIP_SYSTEM" -eq 1 ] && REMOTE_ARGS+=(--skip-system)
   [ "$SKIP_USER" -eq 1 ] && REMOTE_ARGS+=(--skip-user)
   [ "$DISABLE_NVIDIA" -eq 1 ] && REMOTE_ARGS+=(--disable-nvidia)
-  [ "$INSTALL_SSH_ROUTE" -eq 1 ] && REMOTE_ARGS+=(--install-ssh-route)
   [ "$CLEAR_MISE_CACHE" -eq 1 ] && REMOTE_ARGS+=(--clear-mise-cache)
 
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -156,9 +151,8 @@ apply_system() {
     $SUDO bash -euo pipefail -c '
       f=/etc/dos/settings
       touch "$f"
-      grep -q "^DOS_USER=" "$f"         || printf "DOS_USER=%q\n" "$1" >> "$f"
-      grep -q "^DOS_ROLE=" "$f"         || printf "DOS_ROLE=%q\n" "$2" >> "$f"
-      grep -q "^DOS_TUNNEL_UNITS=" "$f" || echo '\''DOS_TUNNEL_UNITS="frpc frpc-aliyun frpc-stcp myworkflow-vpn-client headless-vpn"'\'' >> "$f"
+      grep -q "^DOS_USER=" "$f" || printf "DOS_USER=%q\n" "$1" >> "$f"
+      grep -q "^DOS_ROLE=" "$f" || printf "DOS_ROLE=%q\n" "$2" >> "$f"
     ' _ "$TARGET_USER" "$ROLE"
   fi
 
@@ -298,12 +292,6 @@ apply_user() {
 
   run mkdir -p "$HOME/.local/bin"
   run install -m 0755 "$REPO_ROOT/bin/agent-display" "$HOME/.local/bin/agent-display"
-
-  if [ "$INSTALL_SSH_ROUTE" -eq 1 ]; then
-    run mkdir -p "$HOME/.ssh"
-    run chmod 0700 "$HOME/.ssh"
-    run install -m 0755 "$REPO_ROOT/profiles/net-cn/ssh-route" "$HOME/.ssh/ssh-route"
-  fi
 
   local limits_src=""
   case "$ROLE" in

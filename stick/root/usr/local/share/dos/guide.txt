@@ -18,8 +18,8 @@
 
 === network ===
 - nftables (/etc/dos/firewall.nft) trusts loopback, LAN, Tailscale, and Docker bridges; unsolicited public inbound is dropped except TCP 22 (key-only SSH).
-- net-watchdog runs every 2 minutes to self-heal network, Tailscale, FRP tunnels, and headless VPN without rebooting.
-- Control workstation uses `profiles/net-cn/ssh-route` for automatic Tailscale -> STCP -> FRP relay failover.
+- net-watchdog runs every 2 minutes to self-heal network and Tailscale without rebooting.
+- Remote fleet access uses Tailscale exclusively.
 
 === worktree ===
 - Run `dos worktree <branch> [dir]` inside any git repository to create a new worktree and automatically CoW reflink-clone `node_modules` and `.venv` in <1s.

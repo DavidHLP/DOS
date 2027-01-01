@@ -1,6 +1,6 @@
 # `profiles/role-service/` — 常驻核心服务节点
 
-适用于运行记忆服务（Hindsight）、检索服务（Meilisearch）、本地网关（Magpie）和反向隧道的常驻主机。
+适用于运行记忆服务（Hindsight）、检索服务（Meilisearch）等常驻核心服务的主机。
 
 ## 设计原则
 

@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 # Runs every 2 minutes from net-watchdog.timer.
-# Self-heals network, Tailscale, FRP tunnels, and headless VPN without ever rebooting on outage.
+# Self-heals network and Tailscale without ever rebooting on a network outage.
 set -uo pipefail
 
 COUNT_FILE="/run/dos-net-watchdog.count"
-DEFAULT_TUNNELS="frpc frpc-aliyun frpc-stcp myworkflow-vpn-client headless-vpn"
 
 restart_tailscale() {
   systemctl -q is-enabled tailscaled 2>/dev/null && systemctl restart tailscaled 2>/dev/null || true
@@ -40,39 +39,12 @@ check_tailscale_health() {
   esac
 }
 
-heal_user_tunnels() {
-  local dos_user="" tunnels="$DEFAULT_TUNNELS"
-  if [ -r /etc/dos/settings ]; then
-    dos_user=$(awk -F= '/^DOS_USER=/{print $2; exit}' /etc/dos/settings || true)
-    local cfg_tunnels
-    cfg_tunnels=$(awk -F= '/^DOS_TUNNEL_UNITS=/{sub(/^[^=]*=/,""); gsub(/^"|"$/,""); print; exit}' /etc/dos/settings || true)
-    [ -n "$cfg_tunnels" ] && tunnels="$cfg_tunnels"
-  fi
-  [ -n "$dos_user" ] || return 0
-  local uid
-  uid=$(id -u "$dos_user" 2>/dev/null || true)
-  [ -n "$uid" ] || return 0
-
-  for svc in $tunnels; do
-    if XDG_RUNTIME_DIR="/run/user/$uid" runuser -u "$dos_user" -- systemctl --user -q is-enabled "${svc}.service" 2>/dev/null; then
-      if ! XDG_RUNTIME_DIR="/run/user/$uid" runuser -u "$dos_user" -- systemctl --user -q is-active "${svc}.service" 2>/dev/null; then
-        logger -t net-watchdog "restarting inactive user tunnel service: ${svc}.service"
-        XDG_RUNTIME_DIR="/run/user/$uid" runuser -u "$dos_user" -- systemctl --user restart "${svc}.service" 2>/dev/null || true
-      fi
-    elif systemctl -q is-enabled "${svc}.service" 2>/dev/null && ! systemctl -q is-active "${svc}.service" 2>/dev/null; then
-      logger -t net-watchdog "restarting inactive system tunnel service: ${svc}.service"
-      systemctl restart "${svc}.service" 2>/dev/null || true
-    fi
-  done
-}
-
 GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}')
 if { [ -n "$GW" ] && ping -c1 -W3 "$GW" >/dev/null 2>&1; } ||
    ping -c1 -W3 1.1.1.1 >/dev/null 2>&1 ||
    curl -fsS --max-time 8 -o /dev/null https://pkgs.tailscale.com; then
   echo 0 > "$COUNT_FILE"
   check_tailscale_health
-  heal_user_tunnels
   exit 0
 fi
 
@@ -89,6 +61,5 @@ case $((N % 8)) in
     systemctl -q is-active NetworkManager 2>/dev/null && systemctl restart NetworkManager || true
     systemctl -q is-active systemd-networkd 2>/dev/null && systemctl restart systemd-networkd || true
     restart_tailscale
-    heal_user_tunnels
     ;;
 esac
